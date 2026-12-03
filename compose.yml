@@ -1,0 +1,32 @@
+services:
+  api:
+    build: .
+    env_file:
+      - path: .env
+        required: false
+    volumes:
+      - relay_data:/data
+    ports:
+      - "127.0.0.1:8765:8765"
+    init: true
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; assert urlopen('http://127.0.0.1:8765/api/v1/health', timeout=2).status == 200"]
+      interval: 10s
+      timeout: 4s
+      retries: 5
+  worker:
+    build: .
+    env_file:
+      - path: .env
+        required: false
+    volumes:
+      - relay_data:/data
+    command: ["python", "-m", "relay.worker"]
+    depends_on:
+      api:
+        condition: service_healthy
+    init: true
+    restart: unless-stopped
+volumes:
+  relay_data:

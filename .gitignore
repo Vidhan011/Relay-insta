@@ -1,0 +1,10 @@
+.env
+.env.*
+!.env.example
+.relay-env-*
+.venv/
+data/
+web/node_modules/
+__pycache__/
+*.pyc
+.DS_Store

@@ -1,0 +1,1 @@
+{"name":"relay-console","private":true,"type":"module","scripts":{"dev":"vite","build":"vite build"},"dependencies":{"lucide-react":"0.468.0","react":"19.2.7","react-dom":"19.2.7"},"devDependencies":{"vite":"6.4.3"}}
