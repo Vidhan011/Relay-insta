@@ -63,7 +63,7 @@ def emit(c, kind, message, campaign=None, job=None, severity="info"):
 def migrate():
     with db(True) as c:
         version = c.execute("PRAGMA user_version").fetchone()[0]
-        for number in range(version+1,5):
+        for number in range(version+1,8):
             migration=Path(__file__).parent / "migrations" / f"{number:03}.sql"
             for statement in migration.read_text().split(";"):
                 if statement.strip():

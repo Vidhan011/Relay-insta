@@ -4,6 +4,9 @@ import io
 import ipaddress
 import os
 import re
+import shutil
+import subprocess
+import json
 import time
 import warnings
 from contextlib import closing
@@ -128,14 +131,46 @@ def instagram_jpeg(asset):
         with Image.open(io.BytesIO(data)) as image:
             if image.format!="JPEG":
                 raise Rejected("The stored image must be a JPEG for Instagram.")
+            image.load()
             width,height=ImageOps.exif_transpose(image).size
+            if not 320<=width<=1440:
+                raise Rejected("Export a JPEG between 320 and 1440 pixels wide.")
             if not 0.8<=width/height<=1.91:
                 raise Rejected("Crop the JPEG to an aspect ratio from 4:5 through 1.91:1.")
     except (OSError, ValueError, Image.DecompressionBombError):
         raise Rejected("The stored JPEG could not be decoded. Export a new JPEG and approve it.") from None
     return data
 
-def s3_media_url(data):
+def instagram_reel(asset):
+    path=MEDIA/asset["file"]
+    program=shutil.which("ffprobe")
+    if not program:
+        raise Rejected("Install FFmpeg with ffprobe to deploy Reel publishing.")
+    try:
+        if not path.is_file() or not 0<path.stat().st_size<=SIZE:
+            raise ValueError("unsupported file size")
+        output=subprocess.run([program,"-v","error","-show_format","-show_streams","-of","json",str(path)],
+                              check=True,capture_output=True,timeout=8)
+        record=json.loads(output.stdout)
+        fmt=record["format"]
+        video=next(s for s in record["streams"] if s["codec_type"]=="video")
+        audio=[s for s in record["streams"] if s["codec_type"]=="audio"]
+        width,height=int(video["width"]),int(video["height"])
+        numerator,denominator=map(int,video["avg_frame_rate"].split("/"))
+        duration=float(fmt["duration"])
+        rate=numerator/denominator
+    except (OSError,subprocess.SubprocessError,ValueError,KeyError,StopIteration,ZeroDivisionError,TypeError):
+        raise Rejected("The MP4 could not be inspected. Export a valid Reel and try again.") from None
+    if "mp4" not in fmt["format_name"].split(",") or video["codec_name"] not in ("h264","hevc"):
+        raise Rejected("Export an MP4 with H.264 or HEVC video for Instagram.")
+    if any(stream["codec_name"]!="aac" or int(stream.get("sample_rate","0"))>48000 for stream in audio):
+        raise Rejected("Use AAC audio at 48 kHz or below for a Reel.")
+    if not (3<=duration<=900 and 23<=rate<=60 and 0.55<=width/height<=0.58 and width<=1920):
+        raise Rejected("Use a 9:16 Reel with 23–60 FPS, 3 seconds to 15 minutes, and width up to 1920 px.")
+    return path.read_bytes()
+
+
+def s3_media_url(data,mime="image/jpeg"):
     try:
         from botocore.config import Config
         from botocore.exceptions import BotoCoreError, ClientError
@@ -146,44 +181,49 @@ def s3_media_url(data):
     if endpoint and not https_base(endpoint):
         raise Rejected("The S3 media endpoint must be a public HTTPS endpoint.")
     bucket=os.environ["META_MEDIA_S3_BUCKET"]
-    key="relay/instagram/"+hashlib.sha256(data).hexdigest()+".jpg"
+    key="relay/instagram/"+hashlib.sha256(data).hexdigest()+(".mp4" if mime=="video/mp4" else ".jpg")
     try:
         with closing(get_session().create_client("s3",endpoint_url=endpoint,
              region_name=os.getenv("META_MEDIA_S3_REGION") or None,
              config=Config(signature_version="s3v4",connect_timeout=4,read_timeout=6,retries={"total_max_attempts":1},
                            s3={"addressing_style":"path"}))) as client:
-            client.put_object(Bucket=bucket,Key=key,Body=data,ContentType="image/jpeg",CacheControl="private, no-store")
+            client.put_object(Bucket=bucket,Key=key,Body=data,ContentType=mime,CacheControl="private, no-store")
             return client.generate_presigned_url("get_object",Params={"Bucket":bucket,"Key":key},ExpiresIn=MEDIA_TTL)
     except (BotoCoreError,ClientError,ValueError):
         raise Rejected("S3 media upload failed. Check the bucket endpoint and the worker’s PutObject/GetObject permissions.") from None
 
 def execution_media(asset,request_key):
-    data=instagram_jpeg(asset)
-    url=s3_media_url(data) if os.getenv("META_MEDIA_S3_BUCKET") else signed_url(asset["id"],request_key)
+    mime=asset["media_type"]
+    data=instagram_reel(asset) if mime=="video/mp4" else instagram_jpeg(asset)
+    url=(s3_media_url(data,mime) if mime=="video/mp4" else s3_media_url(data)) if os.getenv("META_MEDIA_S3_BUCKET") else signed_url(asset["id"],request_key)
     location=urlparse(url)
     # Signatures are bearer credentials. Record only the origin, path and expiry.
     details={"url":f"{location.scheme}://{location.netloc}{location.path}",
              "expires":stamp(MEDIA_TTL),"request_key":request_key,"bytes":len(data)}
     return url,data,details
 
-def verify_public_jpeg(url,expected):
+def verify_public_media(url,expected,expected_mime):
     try:
-        with httpx.stream("GET",url,timeout=8,follow_redirects=False,headers={"Accept":"image/jpeg"}) as response:
+        with httpx.stream("GET",url,timeout=8,follow_redirects=False,headers={"Accept":expected_mime}) as response:
             if response.status_code!=200:
                 raise Rejected(f"Media hosting returned HTTP {response.status_code}. Check public HTTPS hosting and generate a fresh signed URL.")
             mime=response.headers.get("content-type","").split(";",1)[0].lower()
-            if mime!="image/jpeg":
-                raise Rejected("The signed media URL did not return image/jpeg. Check for a tunnel or sign-in page.")
+            if mime!=expected_mime:
+                raise Rejected(f"The signed media URL did not return {expected_mime}. Check for a tunnel or sign-in page.")
             length=response.headers.get("content-length")
             if length is not None and length!=str(len(expected)):
-                raise Rejected("The signed media response has the wrong Content-Length. Check the stored JPEG and media gateway.")
+                raise Rejected("The signed media response has the wrong Content-Length. Check the stored media and media gateway.")
             received=bytearray()
             for chunk in response.iter_bytes():
                 received.extend(chunk)
                 if len(received)>len(expected):
                     break
             if received!=expected:
-                raise Rejected("The signed media response differs from the approved JPEG. Check storage or proxy configuration.")
+                raise Rejected("The signed media response differs from the approved creative. Check storage or proxy configuration.")
             return {"status":response.status_code,"content_type":mime,"content_length":length,"redirects":0}
     except httpx.HTTPError:
         raise Rejected("The signed media host could not be reached over public HTTPS. Restore the media origin or configure private S3 storage.") from None
+
+
+def verify_public_jpeg(url,expected):
+    return verify_public_media(url,expected,"image/jpeg")

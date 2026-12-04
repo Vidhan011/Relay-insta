@@ -5,6 +5,8 @@ import { api, Badge, Button, Empty, Field, go, Load, Logo, Modal, NAV, SearchBox
 import Overview,{EventList} from './overview.jsx';
 import Campaigns,{Builder,CampaignDetail} from './campaigns.jsx';
 import Network,{AccountInspector} from './network.jsx';
+import NetworkIntelligence from './network-intelligence.jsx';
+import AgentChat from './agent-chat.jsx';
 import Creative,{AssetInspector} from './creative.jsx';
 import { Analytics, Approvals, Audience, BrandDirectory, Execution, Intelligence, Integrations, JobInspector, Memory, Settings } from './operations.jsx';
 import './styles.css';
@@ -86,6 +88,8 @@ function App(){
   let content;
   switch(page){
     case 'campaigns':content=id?<CampaignDetail key={id} cid={id} tab={tab} {...shared}/>:<Campaigns {...shared}/>;break;
+    case 'agent-chat':content=<AgentChat {...shared}/>;break;
+    case 'intelligence':content=<NetworkIntelligence {...shared}/>;break;
     case 'network':content=<Network key={id||'network'} subroute={id} {...shared}/>;break;
     case 'creative':content=<Creative {...shared}/>;break;
     case 'audiences':content=<Audience {...shared}/>;break;

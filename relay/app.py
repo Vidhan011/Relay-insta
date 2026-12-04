@@ -21,9 +21,14 @@ from . import media, meta
 from .db import MEDIA, ROOT, db, dump, emit, load, now, one, rows, set_setting, setting, stamp, uid
 from .seed import seed, seed_records
 from .openapi import spec
+from .intelligence_api import bp as intelligence_bp
+from .chat import bp as agent_chat_bp
+from .intelligence import reset_simulated_intelligence, sync_agents
 from .workflow import Rejected, assignments, campaign, finalize, get_job_list, last_run, supersede_plan, transition, validate_plan
 
 app=Flask(__name__,static_folder=None)
+app.register_blueprint(intelligence_bp)
+app.register_blueprint(agent_chat_bp)
 app.secret_key=os.getenv("RELAY_SESSION_KEY") or secrets.token_hex(32)
 app.config.update(MAX_CONTENT_LENGTH=media.SIZE+256*1024, SESSION_COOKIE_HTTPONLY=True,
                   SESSION_COOKIE_SAMESITE="Lax",SESSION_COOKIE_SECURE=os.getenv("RELAY_SECURE_COOKIE")=="1")
@@ -178,7 +183,7 @@ def campaign_input(c,data,cid=None):
         raise Rejected("Only campaigns awaiting approval or in draft can be edited.")
     if cid:
         previous_accounts=[r["account_id"] for r in rows(c,"SELECT account_id FROM selections WHERE campaign_id=?",(cid,))]
-        previous_assets=[r["asset_id"] for r in rows(c,"SELECT asset_id FROM campaign_assets WHERE campaign_id=?",(cid,))]
+        previous_assets=old["options"].get("creative_order") or [r["asset_id"] for r in rows(c,"SELECT asset_id FROM campaign_assets WHERE campaign_id=?",(cid,))]
         submitted=data.get("options",{})
         if not isinstance(submitted,dict):
             raise Rejected("Invalid campaign details.",400)
@@ -206,6 +211,9 @@ def campaign_input(c,data,cid=None):
     publication_type=short(options,"publication_type",24,"sponsored")
     if publication_type not in ("sponsored","unpaid_editorial"):
         raise Rejected("Choose Sponsored / commercial or Unpaid editorial.",400)
+    publication_format=short(options,"publication_format",12,"image")
+    if publication_format not in ("image","reel","carousel"):
+        raise Rejected("Choose Image, Reel or Carousel.",400)
     options={**{key:short(options,key,2000) for key in ("product","messaging","cta","landing","guidelines","prohibited","required_disclosure","review_deadline")},
              **{key:integer(options,key) for key in ("production","reserve")},"creator_fee":manual_fee,"publication_type":publication_type}
     for key in ("rights_confirmed","editorial_confirmed","partnership_required","partnership_confirmed"):
@@ -217,9 +225,11 @@ def campaign_input(c,data,cid=None):
         raise Rejected("Select a supported two-decimal ISO currency.",400)
     account_ids=id_list(data,"account_ids")
     asset_ids=id_list(data,"asset_ids",100)
+    options.update(publication_format=publication_format,creative_order=asset_ids)
     for account_id in account_ids:
-        if pick(c,"accounts",account_id)["environment"]!=env:
-            raise Rejected("Selected account is in another environment.",400)
+        selected=pick(c,"accounts",account_id)
+        if selected["environment"]!=env or selected["kind"]=="Lab account":
+            raise Rejected("Choose an account in this campaign’s distribution environment. Experiment accounts stay in the Lab.",400)
     for asset_id in asset_ids:
         ab=pick(c,"assets",asset_id)["brand_id"]
         if ab and ab!=brand["id"]:
@@ -420,7 +430,9 @@ def revise_creative_terms(c,asset,terms):
                 WHERE asset_id=? AND campaigns.state='Planning'""",(asset["id"],)):
         raise Rejected("Wait for planning to finish before editing this creative.")
     if one(c,"""SELECT campaigns.id FROM campaigns JOIN assignments ON campaigns.id=campaign_id
-                WHERE asset_id=? AND campaigns.state IN ('Approved','Scheduled','Running','Paused')""",(asset["id"],)):
+                WHERE (assignments.asset_id=? OR EXISTS (SELECT 1 FROM assignment_media
+                WHERE assignment_id=assignments.id AND asset_id=?))
+                AND campaigns.state IN ('Approved','Scheduled','Running','Paused')""",(asset["id"],asset["id"])):
         raise Rejected("This creative is assigned to an approved or active campaign. Create a new creative version to edit its terms.")
     c.execute("""UPDATE assets SET rights_basis=?,rights_until=?,disclosure_mode=?,disclosure=?,status='Draft' WHERE id=?""",
               (terms["rights_basis"],terms["rights_until"],terms["disclosure_mode"],terms["disclosure"],asset["id"]))
@@ -474,7 +486,9 @@ def asset_action(aid,action):
             emit(c,"approval",f"Creative approved · {item['name']}")
         elif action=="archive" and item["status"]!="Archived":
             if one(c,"""SELECT assignments.id FROM assignments JOIN campaigns ON campaigns.id=campaign_id
-                    WHERE asset_id=? AND campaigns.state IN ('Approved','Scheduled','Running','Paused')""",(aid,)):
+                    WHERE (assignments.asset_id=? OR EXISTS (SELECT 1 FROM assignment_media
+                    WHERE assignment_id=assignments.id AND asset_id=?))
+                    AND campaigns.state IN ('Approved','Scheduled','Running','Paused')""",(aid,aid)):
                 raise Rejected("This creative is assigned to an active campaign.")
             c.execute("UPDATE assets SET status='Archived' WHERE id=?",(aid,))
         elif action in ("versions","duplicate"):
@@ -506,7 +520,7 @@ def public_media(aid):
         abort(404)
     with db() as c:
         asset=one(c,"SELECT * FROM assets WHERE id=?",(aid,))
-    if asset and asset["media_type"]=="image/jpeg" and asset["status"]=="Approved" and (MEDIA/asset["file"]).is_file():
+    if asset and asset["media_type"] in ("image/jpeg","video/mp4") and asset["status"]=="Approved" and (MEDIA/asset["file"]).is_file():
         response=serve_media(asset,True)
     else:
         response=app.response_class(status=404)
@@ -761,6 +775,9 @@ def reset_simulation():
     runs=f"SELECT id FROM runs WHERE campaign_id IN ({simulations})"
     accounts="SELECT id FROM accounts WHERE environment='simulation'"
     with db(True) as c:
+        reset_simulated_intelligence(c)
+        c.execute(f"DELETE FROM carousel_containers WHERE job_id IN ({jobs})")
+        c.execute(f"DELETE FROM assignment_media WHERE assignment_id IN (SELECT id FROM assignments WHERE campaign_id IN ({simulations}))")
         c.execute(f"DELETE FROM events WHERE campaign_id IN ({simulations}) OR kind IN ('seed','simulation')")
         for table,key,selection in [
             ("metrics","job_id",jobs),("attempts","job_id",jobs),("steps","run_id",runs),
@@ -854,6 +871,7 @@ def callback():
                          ON CONFLICT(account_id) DO UPDATE SET token=excluded.token,scopes=excluded.scopes,expires=excluded.expires,
                          login_method=excluded.login_method,business_id=excluded.business_id,config_id=excluded.config_id""",
                       (aid,token,dump(scopes),expiry,method,profile.get("business_id"),profile.get("config_id")))
+        sync_agents(c)
         emit(c,"integration",f"Authorised Instagram accounts connected · {len(records)}")
     return redirect("/#/integrations")
 
@@ -885,6 +903,8 @@ def create_app():
         if not os.getenv("RELAY_ACCESS_PASSWORD") or len(os.getenv("RELAY_SESSION_KEY",""))<32 or os.getenv("RELAY_SECURE_COOKIE")!="1":
             raise RuntimeError("Meta setup requires RELAY_ACCESS_PASSWORD, a stable RELAY_SESSION_KEY (32+ characters), and RELAY_SECURE_COOKIE=1.")
     seed()
+    with db(True) as c:
+        sync_agents(c)
     return app
 
 if __name__=="__main__":

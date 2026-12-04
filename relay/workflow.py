@@ -99,10 +99,19 @@ def asset_issues(asset, cp, scheduled):
         local_day=datetime.fromisoformat(scheduled).astimezone(ZoneInfo("Asia/Kolkata")).date().isoformat()
         if asset["rights_until"]<local_day:
             issues.append(f"Usage rights expire on {asset['rights_until']} IST. Renew the rights or select a creative valid on {local_day} IST.")
+    publication_format=cp["options"].get("publication_format","image")
+    if publication_format=="reel" and asset["media_type"]!="video/mp4":
+        issues.append("Attach an MP4 video for a Reel.")
+    elif publication_format=="carousel" and asset["media_type"]!="image/jpeg":
+        issues.append("Each slide in an Instagram image carousel must be a JPEG.")
     if cp["environment"]=="live":
         from .media import hosting_configured
-        if asset["media_type"]!="image/jpeg":
-            issues.append("Upload a JPEG for live Instagram publishing.")
+        if publication_format=="image" and asset["media_type"]!="image/jpeg":
+            issues.append("Upload a JPEG for live Instagram image publishing.")
+        if publication_format=="reel":
+            import shutil
+            if not shutil.which("ffprobe"):
+                issues.append("Install FFmpeg with ffprobe to validate Reel files.")
         if not hosting_configured():
             issues.append("Configure a publicly reachable HTTPS media base for live Instagram publishing.")
         if asset["width"] and asset["height"] and not 0.8<=asset["width"]/asset["height"]<=1.91:
@@ -158,6 +167,10 @@ def generate(c, run):
     cp=campaign(c,cid)
     sources = rows(c,"SELECT accounts.* FROM accounts JOIN selections ON account_id=accounts.id WHERE campaign_id=?",(cid,))
     assets = rows(c,"SELECT assets.* FROM assets JOIN campaign_assets ON asset_id=assets.id WHERE campaign_id=? ORDER BY assets.created,assets.id",(cid,))
+    format_key=cp["options"].get("publication_format","image")
+    if format_key=="carousel":
+        order={aid:i for i,aid in enumerate(cp["options"].get("creative_order",[]))}
+        assets.sort(key=lambda asset:order.get(asset["id"],len(order)))
     markets = cp["audience"].get("markets",[])
     languages = cp["audience"].get("languages",[])
     sources.sort(key=lambda a:(a["market"] not in markets,a["language"] not in languages,-a["reach"],a["id"]))
@@ -168,6 +181,8 @@ def generate(c, run):
     remaining = cp["budget"]-fixed
     manual_fee = 0 if editorial(cp) else cp["options"].get("creator_fee")
     issues=campaign_issues(cp)
+    if format_key=="carousel" and not 2<=len(assets)<=10:
+        issues.append("Attach 2 to 10 approved JPEGs for the carousel.")
     reviews={asset["id"]:asset_issues(asset,cp,earliest) for asset in assets}
     asset_blockers=set()
     currency_conflict = cp["environment"]=="simulation" and cp["currency"]!="INR" and manual_fee is None
@@ -186,7 +201,7 @@ def generate(c, run):
             problems=asset_issues(asset,cp,scheduled)
             if not problems:
                 options.append(asset)
-        if not options:
+        if not options or (format_key=="carousel" and len(options)!=len(assets)):
             for asset in assets:
                 asset_blockers.update(f"{asset['name']}: {problem}" for problem in asset_issues(asset,cp,scheduled))
             continue
@@ -195,10 +210,14 @@ def generate(c, run):
             budget_warnings.append(account["name"])
             continue
         remaining -= fee
-        asset=options[len(assigned)%len(options)]
+        asset=options[0] if format_key=="carousel" else options[len(assigned)%len(options)]
+        aid=uid("asn")
         assigned.append(account)
+        fmt={"carousel":"Carousel","reel":"Reel"}.get(format_key,"Image" if asset["media_type"].startswith("image/") else "Video")
         c.execute("INSERT INTO assignments VALUES (?,?,?,?,?,?,?,?)",
-                  (uid("asn"),rid,cid,account["id"],asset["id"],fee,"Image" if asset["media_type"].startswith("image/") else "Video",scheduled))
+                  (aid,rid,cid,account["id"],asset["id"],fee,fmt,scheduled))
+        if format_key=="carousel":
+            c.executemany("INSERT INTO assignment_media VALUES (?,?,?)",[(aid,pos,item["id"]) for pos,item in enumerate(options)])
     if not eligible:
         issues.append("Select at least one authorised account.")
     if not assets:
@@ -241,16 +260,34 @@ def assignments(c, rid):
         FROM assignments JOIN accounts ON accounts.id=account_id JOIN assets ON assets.id=asset_id
         WHERE run_id=? ORDER BY scheduled""",(rid,))
 
+def assignment_assets(c,assignment_id,primary):
+    linked=rows(c,"""SELECT assets.* FROM assignment_media JOIN assets ON asset_id=assets.id
+                    WHERE assignment_id=? ORDER BY position""",(assignment_id,))
+    return linked or [one(c,"SELECT * FROM assets WHERE id=?",(primary,))]
+
+
+def assignment_issue(c,assignment_id,primary,cp,scheduled):
+    files=assignment_assets(c,assignment_id,primary)
+    if cp["options"].get("publication_format")=="carousel" and not 2<=len(files)<=10:
+        return "Regenerate the carousel plan with 2 to 10 approved JPEGs."
+    for asset in files:
+        issue=asset_issue(asset,cp,scheduled)
+        if issue:
+            return issue
+    return ""
+
+
 def validate_plan(c, cp, run):
-    if not run or run["status"]!="Completed" or run["output"].get("blockers"):
+    if run and run["output"].get("blockers"):
+        raise Rejected(" ".join(run["output"]["blockers"]))
+    if not run or run["status"]!="Completed":
         raise Rejected("Generate a valid plan before continuing.")
     records=assignments(c,run["id"])
     if not records:
         raise Rejected("The plan has no proposed publications.")
     for record in records:
         account=one(c,"SELECT * FROM accounts WHERE id=?",(record["account_id"],))
-        asset=one(c,"SELECT * FROM assets WHERE id=?",(record["asset_id"],))
-        issue=check_permission(c,account) or asset_issue(asset,cp,max(record["scheduled"],stamp()))
+        issue=check_permission(c,account) or assignment_issue(c,record["id"],record["asset_id"],cp,max(record["scheduled"],stamp()))
         if editorial(cp) and record["fee"]!=0:
             issue="Unpaid editorial publications must have zero creator compensation."
         if issue:
@@ -266,10 +303,86 @@ def enqueue(c,cp,run,immediate=False):
         for i,item in enumerate(pending):
             c.execute("UPDATE jobs SET state='Queued',due=?,updated=? WHERE id=?",(stamp(2+i*2),stamp(),item["id"]))
 
+def editorial_asset(c,source,brand,caption):
+    if source["status"]=="Archived":
+        raise Rejected("Choose a creative that is available in the workspace.")
+    if source["rights_basis"]=="licensed" or source["rights_until"] or source["disclosure"].strip():
+        raise Rejected("This creative has a recorded licence, rights expiry, or sponsorship disclosure. Use the existing campaign workflow.")
+    aid=uid("asset")
+    c.execute("""INSERT INTO assets(id,brand_id,name,media_type,file,status,caption,disclosure,rights_until,version_of,
+              width,height,created,rights_basis,disclosure_mode)
+              VALUES (?,?,?,?,?,'Approved',?,'',NULL,?,?,?,?,'owned','not_applicable')""",
+              (aid,brand,source["name"]+" · Instagram",source["media_type"],source["file"],caption,source["id"],
+               source["width"],source["height"],stamp()))
+    return aid
+
+
+def schedule_editorial(c,cp):
+    from . import media,pacing
+
+    if cp["environment"]!="live" or not editorial(cp):
+        raise Rejected("Quick scheduling is available for unpaid editorial campaigns on owned Instagram accounts.")
+    if cp["state"]=="Scheduled":
+        return
+    if cp["state"] not in ("Draft","Awaiting Approval") or cp["archived"]:
+        raise Rejected("Open a draft editorial campaign to schedule it.")
+    if os.getenv("META_LIVE_ENABLED")!="1" or setting(c,"emergency")=="1":
+        raise Rejected("Live Instagram publishing is paused or disabled.")
+    if cp["ends"] and cp["ends"]<stamp():
+        raise Rejected("The campaign publication window has ended.")
+    if not media.hosting_configured():
+        raise Rejected("Instagram can’t fetch the creative while RELAY’s public media gateway is offline. Wait for media hosting to recover, then confirm again.")
+    selected=rows(c,"SELECT accounts.* FROM accounts JOIN selections ON account_id=accounts.id WHERE campaign_id=?",(cp["id"],))
+    for account in selected:
+        if issue:=check_permission(c,account):
+            raise Rejected(f"@{account['handle']}: {issue}.")
+    options={**cp["options"],"rights_confirmed":True,"editorial_confirmed":True}
+    creatives=rows(c,"SELECT assets.* FROM assets JOIN campaign_assets ON asset_id=assets.id WHERE campaign_id=?",(cp["id"],))
+    copies={}
+    for source in creatives:
+        if source["status"]=="Approved" and source["rights_basis"]=="owned" and source["disclosure_mode"]=="not_applicable" and not source["rights_until"] and not source["disclosure"].strip():
+            continue
+        aid=editorial_asset(c,source,source["brand_id"] or cp["brand_id"],source["caption"])
+        copies[source["id"]]=aid
+        c.execute("UPDATE campaign_assets SET asset_id=? WHERE campaign_id=? AND asset_id=?",(aid,cp["id"],source["id"]))
+    if copies:
+        order=options.get("creative_order") or [source["id"] for source in creatives]
+        options["creative_order"]=[copies.get(aid,aid) for aid in order]
+    c.execute("UPDATE campaigns SET options=?,updated=? WHERE id=?",(dump(options),stamp(),cp["id"]))
+    queue_plan(c,campaign(c,cp["id"]))
+    _,plan=generate(c,last_run(c,cp["id"]))
+    if plan["blockers"]:
+        raise Rejected(" ".join(plan["blockers"]))
+    run=last_run(c,cp["id"])
+    group_slots={}
+    for assignment in assignments(c,run["id"]):
+        due=pacing.next_post_slot(c,assignment["account_id"],assignment["scheduled"])
+        group=pacing.profile(c,assignment["account_id"])["social_group"].strip().casefold()
+        if group:
+            if group in group_slots:
+                due=max(due,pacing.add_minutes(group_slots[group],pacing.GROUP_POST_SPACING))
+            group_slots[group]=due
+        if cp["ends"] and due>cp["ends"]:
+            raise Rejected(f"@{assignment['handle']}: the next account slot is outside the campaign window.")
+        c.execute("UPDATE assignments SET scheduled=? WHERE id=?",(due,assignment["id"]))
+    validate_plan(c,campaign(c,cp["id"]),run)
+    event_time=stamp()
+    c.execute("INSERT INTO approvals VALUES (?,?,?,'Approved',?,?,'Workspace operator')",
+              (uid("apr"),cp["id"],run["id"],event_time,event_time))
+    enqueue(c,cp,run)
+    state(c,cp["id"],"Scheduled")
+    emit(c,"schedule","Unpaid editorial campaign confirmed and scheduled",cp["id"],severity="success")
+
+
 def transition(c, cp, action, data):
     cid, current = cp["id"], cp["state"]
     if cp["archived"]:
         raise Rejected("This campaign is archived.")
+    if action=="schedule-editorial":
+        if data.get("confirm") is not True:
+            raise Rejected("Confirm the displayed editorial campaign schedule.")
+        schedule_editorial(c,cp)
+        return
     if action=="generate-plan":
         queue_plan(c,cp)
         return
@@ -329,7 +442,7 @@ def settle(c,job,status,external,error,metrics,diagnostics=None):
     if status=="Retry scheduled" and campaign(c,job["campaign_id"])["state"]=="Cancelled":
         status="Cancelled"
     due=stamp(min(60,2**min(job["attempt"],5)*2)) if status=="Retry scheduled" else job["due"]
-    if status=="Retry scheduled" and job["attempt"]>=4:
+    if status=="Retry scheduled" and job["attempt"]>=(8 if job.get("format") in ("Reel","Carousel") else 4):
         status="Failed"
     c.execute("UPDATE jobs SET state=?,due=?,external_id=?,error=?,lease=NULL,updated=? WHERE id=?",
               (status,due,external,error,stamp(),job["id"]))
@@ -339,6 +452,9 @@ def settle(c,job,status,external,error,metrics,diagnostics=None):
         c.execute("INSERT OR IGNORE INTO metrics VALUES (?,?,?,?,?)",(job["id"],name,value,job["environment"],stamp()))
     description=f"Publication verified · @{job['handle']}" if status=="Verified" else f"{status} · @{job['handle']}: {error or 'See job details'}"
     emit(c,"publish" if status=="Verified" else "job",description,job["campaign_id"],job["id"],"success" if status=="Verified" else "warning")
+    if status=="Verified" and job["environment"]=="simulation":
+        from .intelligence import register_publication
+        register_publication(c,job)
     finalize(c,job["campaign_id"])
 
 def finalize(c, cid):

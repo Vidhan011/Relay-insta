@@ -479,5 +479,43 @@ class RelayTests(unittest.TestCase):
             self.assertEqual(job["state"],"Unknown outcome")
             self.post("/jobs/"+job["id"]+"/retry",code=409)
 
+    def test_carousel_persists_children_across_attempts_and_cannot_duplicate_publish(self):
+        with patch.dict(os.environ,{"META_LIVE_ENABLED":"1","META_PUBLIC_MEDIA_BASE":"https://example.com","META_TOKEN_KEY":"test"}):
+            with store.db(True) as c:
+                c.execute("""INSERT INTO accounts(id,environment,handle,name,market,category,language,followers,reach,fee,status,external_id)
+                             VALUES ('live-1','live','test','Test creator','India','Watches','English',500,0,0,'Ready','111')""")
+                c.execute("INSERT INTO connections(account_id,token,scopes,expires) VALUES (?,?,?,?)",
+                          ("live-1",b"encrypted",store.dump([meta.SCOPE]),store.stamp(3600)))
+            cid=self.campaign(environment="live",accounts=["live-1"])
+            campaign=self.get("/campaigns/"+cid)
+            first=campaign["assets"][0]["id"]
+            second=self.upload(campaign["brand_id"],rights_basis="owned").json["id"]
+            self.post(f"/assets/{second}/approve")
+            response=self.client.patch(API+"/campaigns/"+cid,headers=HEADERS,json={
+                "asset_ids":[second,first],"options":{"publication_format":"carousel","rights_confirmed":True}})
+            self.assertEqual(response.status_code,200,response.json)
+            plan=self.plan(cid)
+            self.assertEqual(plan["assignments"][0]["format"],"Carousel")
+            self.assertEqual(plan["assignments"][0]["asset_id"],second)
+            self.post(f"/assets/{first}/archive",code=409)
+            self.post(f"/campaigns/{cid}/start",{"confirm":"PUBLISH LIVE"})
+            with patch.object(media,"verify_public_media",return_value={"status":200}), \
+                 patch.object(meta,"configured",return_value=True),patch.object(meta,"credential",return_value="test"), \
+                 patch.object(meta,"format_container",side_effect=["201","202","203"]) as prepare, \
+                 patch.object(meta,"container_status",side_effect=["IN_PROGRESS","FINISHED","FINISHED","FINISHED","FINISHED"]), \
+                 patch.object(meta,"publish",return_value="901") as publish,patch.object(meta,"verify",return_value={}):
+                self.make_due(cid)
+                worker.tick()
+                self.assertEqual(prepare.call_count,2)
+                publish.assert_not_called()
+                self.make_due(cid)
+                worker.tick()
+                worker.tick()
+                publish.assert_called_once_with("111","test","203")
+                self.assertEqual(prepare.call_count,3)
+                self.assertEqual(prepare.call_args.args[2]["children"],"201,202")
+            self.assertEqual(self.get("/campaigns/"+cid)["jobs"][0]["external_id"],"901")
+
+
 if __name__=="__main__":
     unittest.main()

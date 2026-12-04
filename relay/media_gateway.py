@@ -1,4 +1,4 @@
-"""Expose only the signed JPEG route through a separate public media origin."""
+"""Expose only the signed media route through a separate public media origin."""
 import os
 
 from waitress import serve

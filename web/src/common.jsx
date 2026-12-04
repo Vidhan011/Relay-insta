@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Activity, ArrowDownRight, ArrowRight, ArrowUpRight, AudioLines, BadgeCheck, Box, CalendarDays, ChartNoAxesCombined, Check, ChevronDown, ChevronsUpDown, CircleHelp, Command, Dot, Ellipsis, FileImage, GitFork, Globe, Hexagon, LayoutGrid, ListFilter, Network, Plus, Radio, Search, Settings2, ShieldCheck, TriangleAlert, X, Zap } from 'lucide-react';
+import { Activity, ArrowDownRight, ArrowRight, ArrowUpRight, AudioLines, BadgeCheck, Box, CalendarDays, ChartNoAxesCombined, Check, ChevronDown, ChevronsUpDown, CircleHelp, Command, Dot, Ellipsis, FileImage, GitFork, Globe, Hexagon, LayoutGrid, ListFilter, MessageSquare, Network, Plus, Radio, Search, Settings2, ShieldCheck, TriangleAlert, X, Zap } from 'lucide-react';
 
 export { Activity, ArrowDownRight, ArrowRight, ArrowUpRight, AudioLines, BadgeCheck, Box, CalendarDays, ChartNoAxesCombined, Check, ChevronDown, ChevronsUpDown, CircleHelp, Command, Dot, Ellipsis, FileImage, GitFork, Globe, Hexagon, LayoutGrid, ListFilter, Network, Plus, Radio, Search, Settings2, ShieldCheck, TriangleAlert, X, Zap };
 export const API = '/api/v1';
@@ -36,7 +36,7 @@ export const NAV=[
   ['WORKSPACE', [
     ['overview','Overview',LayoutGrid],['campaigns','Campaigns',Radio],['network','Distribution Network',Network],['creative','Creative Studio',FileImage],['audiences','Audience Intelligence',Globe],['execution','Execution Monitor',Activity],['analytics','Analytics',ChartNoAxesCombined],
   ]],
-  ['INTELLIGENCE',[['orchestrator','Orchestrator',GitFork],['agents','Agent Activity',AudioLines],['memory','Knowledge & Memory',Box]]],
+  ['INTELLIGENCE',[['agent-chat','Agent Chat',MessageSquare],['intelligence','Network Intelligence',Network],['orchestrator','Orchestrator',GitFork],['agents','Agent Activity',AudioLines],['memory','Knowledge & Memory',Box]]],
   ['MANAGEMENT',[['brands','Brands',Hexagon],['approvals','Approvals',ShieldCheck],['integrations','Integrations',Zap],['settings','Settings',Settings2]]]
 ];
 const compactFormat=new Intl.NumberFormat('en',{notation:'compact',maximumFractionDigits:2});

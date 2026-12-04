@@ -73,7 +73,7 @@ def error_diagnostics(detail,status,token,params,data):
     known=[token,os.getenv("META_APP_SECRET")]
     for fields in (params,data):
         if isinstance(fields,dict):
-            known.extend(fields.get(key) for key in ("access_token","input_token","client_secret","code","image_url"))
+            known.extend(fields.get(key) for key in ("access_token","input_token","client_secret","code","image_url","video_url"))
     record={"http_status":status}
     for field in ("code","error_subcode","is_transient"):
         value=detail.get(field)
@@ -218,7 +218,7 @@ def exchange_unified(code):
     if not selected:
         raise ProviderError("Meta did not share the expected Instagram account. Check the selected business portfolio and account.")
     encrypted=cipher().encrypt(access.encode())
-    allowed={UNIFIED_BASIC,UNIFIED_SCOPE,UNIFIED_INSIGHTS}
+    allowed={UNIFIED_BASIC,UNIFIED_SCOPE,UNIFIED_INSIGHTS,"instagram_manage_comments","instagram_manage_messages"}
     targets_by_scope={}
     for grant in token.get("granular_scopes") or []:
         if isinstance(grant,dict) and grant.get("scope") in allowed and isinstance(grant.get("target_ids"),list):
@@ -254,6 +254,14 @@ def create_container(account,token,url,caption,*,login="instagram"):
     if not str(body.get("id","")).isdigit():
         raise ProviderError("Meta did not confirm a media container.")
     return str(body["id"])
+
+def format_container(account,token,fields,*,login="instagram"):
+    response=graph("POST",account+"/media",token,data=fields,login=login)
+    container=str(response.get("id",""))
+    if not container.isdecimal():
+        raise ProviderError("Meta did not confirm a media container.")
+    return container
+
 
 def container_status(container,token,*,login="instagram"):
     body=graph("GET",container,token,params={"fields":"status_code"},login=login)
