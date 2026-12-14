@@ -1,0 +1,6 @@
+-r requirements.txt
+# Browser E2E suite (e2e/). Local runs need only Playwright plus its browsers:
+#   .venv/bin/python -m playwright install chromium firefox webkit
+# playwright is in requirements.txt (also used by relay/igbrowser)
+# BrowserStack runs: starts the BrowserStack Local tunnel (downloads its binary on first use).
+browserstack-local==1.2.16

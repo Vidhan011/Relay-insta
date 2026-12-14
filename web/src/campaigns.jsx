@@ -1,7 +1,9 @@
-import React,{useMemo,useState} from 'react';
-import { ArrowLeft, ArrowRight, CalendarDays, Check, ChevronRight, Copy, Download, FileImage, GitFork, Plus, Radio, ShieldCheck, Sparkles, TriangleAlert, Upload, Users } from 'lucide-react';
-import { API, api, Badge, BrandIcon, Button, DataTable, date, Definition, Empty, Field, go, LinkButton, Load, Modal, money, number, PageHead, Pager, Panel, SearchBox, Tabs, url, useData } from './common.jsx';
-import { CampaignTable, Chart, EventList } from './overview.jsx';
+import React,{useState} from 'react';
+import { ArrowLeft, ArrowRight, CalendarDays, Check, ChevronRight, Copy, Download, FileImage, GitFork, Plus, Pause, Radio, ShieldCheck, TriangleAlert, Upload, Users } from 'lucide-react';
+import { API, api, Badge, Button, DataTable, date, Definition, Empty, Field, go, LinkButton, Load, Modal, money, number, Pager, Panel, SearchBox, url, useData } from './common.jsx';
+import { Chart, EventList } from './overview.jsx';
+import Storyboard from './storyboard.jsx';
+import {CampaignHeader} from './campaign-header.jsx';
 import PublicationSchedule from './schedule.jsx';
 import {AssetTermsFields,disclosureLabel} from './asset-terms.jsx';
 
@@ -9,21 +11,7 @@ export const MARKETS=['Delhi NCR','Mumbai','Pune','Bengaluru','Hyderabad','Chenn
 const LANGUAGES=['English','Hindi','Marathi','Telugu','Tamil','Bengali','Gujarati','Punjabi'];
 const OBJECTIVES=['Brand awareness','Product launch','Website traffic','Lead generation','Creator partnerships','Event promotion','Product education'];
 const STEP_NAMES=['Campaign brief','Audience','Distribution','Creative assets','Budget & schedule','Intelligent plan','Final review'];
-const STATES=['All campaigns','Running','Scheduled','Awaiting Approval','Draft','Completed','Failed','Paused','Cancelled'];
 const CURRENCIES=['INR','USD','EUR','GBP','AUD','CAD','SGD','AED'];
-
-export default function Campaigns({env,refresh,onCreate}){
-  const {data,error}=useData(url('/campaigns',env),refresh,2500);
-  const [query,setQuery]=useState(''),[filter,setFilter]=useState(()=>localStorage.getItem('relay-campaign-filter')||STATES[0]),[sort,setSort]=useState('Priority'),[page,setPage]=useState(1);
-  if(!data)return <Load error={error}/>;
-  const items=data.filter(c=>(filter===STATES[0]||c.state===filter)&&[c.name,c.brand,c.id,c.objective].join(' ').toLowerCase().includes(query.toLowerCase()));
-  if(sort==='Name')items.sort((a,b)=>a.name.localeCompare(b.name));
-  if(sort==='Latest')items.sort((a,b)=>b.updated.localeCompare(a.updated));
-  if(sort==='Budget')items.sort((a,b)=>b.budget-a.budget);
-  return <><PageHead title="Campaigns" description="Plan, review and distribute sponsored campaigns across your network." actions={<Button tone="primary" icon={Plus} onClick={onCreate}>New campaign</Button>}/>
-    <Panel><div className="toolbar"><SearchBox value={query} onChange={v=>{setQuery(v);setPage(1);}} placeholder="Search campaigns…"/><select aria-label="Campaign status" value={filter} onChange={e=>{setFilter(e.target.value);localStorage.setItem('relay-campaign-filter',e.target.value);setPage(1);}}>{STATES.map(s=><option key={s}>{s}</option>)}</select><select aria-label="Sort campaigns" value={sort} onChange={e=>setSort(e.target.value)}>{['Priority','Name','Latest','Budget'].map(k=><option key={k}>{k}</option>)}</select></div>
-      <CampaignTable items={items.slice((page-1)*12,page*12)}/><Pager page={page} total={items.length} setPage={setPage}/></Panel></>;
-}
 
 export function AssetPreview({asset,small=false}){
   const href=API+'/assets/'+asset.id+'/file';
@@ -90,14 +78,17 @@ export function Builder({env,existing,onDone,onClose}){
   const selectedAssets=assets.filter(x=>draft.asset_ids.includes(x.id));
   const setSelection=(key,ids)=>set(prev=>({...prev,[key]:ids,options:{...prev.options,[key==='asset_ids'?'rights_confirmed':'editorial_confirmed']:false}}));
   const toggle=(key,id)=>setSelection(key,draft[key].includes(id)?draft[key].filter(s=>s!==id):[...draft[key],id]);
+  const amount=x=>Math.round((Number(x)||0)*100);
+  const payload={...draft,budget:amount(draft.budget),options:{...draft.options,
+    production:amount(draft.options.production),reserve:amount(draft.options.reserve),
+    creator_fee:draft.options.creator_fee==null||draft.options.creator_fee===''?null:amount(draft.options.creator_fee)}};
+  const changed=savedPayload!==JSON.stringify(payload);
+  const preview=!changed && planned?.state!=='Draft' && planned?.run;
   async function save(plan=false){
     setBusy(true);setError('');
     try{
-      const amount=x=>Math.round((Number(x)||0)*100);
       let current=saved;
-      // Planning always snapshots the currently edited draft.
-      const payload={...draft,budget:amount(draft.budget),options:{...draft.options,production:amount(draft.options.production),reserve:amount(draft.options.reserve),creator_fee:draft.options.creator_fee===undefined||draft.options.creator_fee===''?null:amount(draft.options.creator_fee)}};
-      const changed=savedPayload!==JSON.stringify(payload);
+
       if(current?.state==='Planning'&&planned?.state!=='Awaiting Approval'&&changed)throw Error('Wait for the current plan to finish before saving changes.');
       if(!current || (changed&&(current.state==='Draft'||planned?.state==='Awaiting Approval'))){
         const rid=saved?.id||existing?.id;
@@ -160,12 +151,12 @@ export function Builder({env,existing,onDone,onClose}){
         </>}
         {step===5&&<>
           <p className="muted">Run eligibility, creative, budget and disclosure checks against the selected records.</p>
-          {planned?.run&&planned.state!=='Draft'?<PlanSummary run={planned.run} currency={draft.currency}/>:<Definition entries={[[ 'Selected accounts',selectedAccounts.length],['Linked assets',selectedAssets.length],['Budget',money(Number(draft.budget)*100,draft.currency)]]}/>}
+          {preview?<PlanSummary run={preview} currency={draft.currency}/>:<Definition entries={[[ 'Selected accounts',selectedAccounts.length],['Linked assets',selectedAssets.length],['Budget',money(Number(draft.budget)*100,draft.currency)]]}/>}
           <Button type="button" tone="primary" icon={GitFork} disabled={busy||planned?.state==='Planning'||(saved?.state==='Planning'&&!planned)} onClick={()=>save(true)}>{busy||planned?.state==='Planning'?'Planning…':planned?.run?'Regenerate plan':'Generate plan'}</Button>
         </>}
         {step===6&&<>
           <Definition entries={[[ 'Campaign',draft.name],['Brand',brand?.name],['Objective',draft.objective],['Environment',draft.environment==='simulation'?'Simulation':'Live Instagram'],['Selected accounts',draft.account_ids.length],['Approved creatives',selectedAssets.filter(x=>x.status==='Approved').length],['Budget',money(Number(draft.budget)*100,draft.currency)]]}/>
-          {planned?.run&&<PlanSummary run={planned.run} currency={draft.currency}/>}
+          {preview&&<PlanSummary run={preview} currency={draft.currency}/>}
           <div className="notice"><ShieldCheck size={16}/> Publishing is available after a valid plan and human approval.</div>
         </>}
         {error&&<div role="alert" className="form-error">{error}</div>}
@@ -187,52 +178,71 @@ export function PlanSummary({run,currency}){
     {output.model_advice&&<p><strong>{output.model_advice.model}</strong> · {output.model_advice.summary}</p>}
   </div>;
 }
+function Evidence({value}){
+  if(Array.isArray(value)){
+    if(!value.length)return 'None';
+    if(value.every(v=>typeof v==='string'))return value.join(' · ');
+    return <ol>{value.map((item,index)=><li key={index}><Evidence value={item}/></li>)}</ol>;
+  }
+  if(value && typeof value==='object')return <dl>{Object.entries(value).map(([key,item])=>
+    <div key={key}><dt>{key.replaceAll('_',' ')}</dt><dd><Evidence value={item}/></dd></div>)}</dl>;
+  if(typeof value==='boolean')return value?'Yes':'No';
+  return value??'—';
+}
 export function AgentSteps({run}){
   if(!run?.steps?.length)return <Empty icon={GitFork} title="No specialist decisions yet" text="Generate a plan to see the orchestration results." />;
-  return <div className="agent-steps">{run.steps.map((step,i)=><details key={step.agent}><summary><span className="agent-index">{String(i+1).padStart(2,'0')}</span><div><strong>{step.agent}</strong><small>{step.output.summary}</small></div><Badge>{step.status}</Badge><ChevronRight size={15}/></summary><pre>{JSON.stringify(step.output,null,2)}</pre></details>)}</div>;
+  return <div className="agent-steps">{run.steps.map((step,i)=><details key={step.agent}><summary><span className="agent-index">{String(i+1).padStart(2,'0')}</span><div><strong>{step.agent}</strong><small>{step.output.summary}</small></div><Badge>{step.status}</Badge><ChevronRight size={15}/></summary><div className="decision-evidence"><Evidence value={Object.fromEntries(Object.entries(step.output).filter(([key])=>key!=='summary'))}/></div></details>)}</div>;
 }
-const DETAIL_TABS=['Overview','Strategy','Distribution','Creatives','Schedule','Approvals','Execution','Performance','Activity'];
 export function JobRows({jobs,onSelect}){
   return jobs.length?<DataTable columns={['Account','Creative','State','Due (IST)','Attempts',' ']}>{jobs.map(j=><tr key={j.id} className="click-row" onClick={()=>onSelect(j.id)}><td><button className="text-link" onClick={e=>{e.stopPropagation();onSelect(j.id);}}>@{j.handle}</button></td><td>{j.asset}</td><td><Badge>{j.state}</Badge></td><td className="mono">{date(j.due,{month:'short',day:'numeric',hour:'2-digit',minute:'2-digit'})}</td><td className="mono">{j.attempt}</td><td><ChevronRight size={15}/></td></tr>)}</DataTable>:<Empty title="No publishing jobs" text="Schedule or start an approved campaign."/>;
 }
-export function CampaignDetail({cid,tab='Overview',refresh,invalidate,toast,onEdit,onJob,onAsset}){
+export function CampaignDetail({cid,env,starred,toggleStar,tab='Storyboard',refresh,invalidate,toast,onEdit,onJob,onAsset}){
   const {data:cp,error}=useData('/campaigns/'+cid,refresh,1500);
   const stats=useData(tab==='Performance'?'/analytics/campaigns/'+cid:null,refresh,2600).data;
   const [working,setWorking]=useState(false),[confirm,setConfirm]=useState(''),[query,setQuery]=useState(''),[answer,setAnswer]=useState('');
   if(!cp)return <Load error={error}/>;
-  const current=cp.state, run=cp.run, pending=cp.approvals.find(a=>a.status==='Pending');
-  const ready=run?.status==='Completed'&&!run.output.blockers?.length&&run.output.count;
-  const mayEdit=['Draft','Awaiting Approval'].includes(current);
-  const primary=current==='Draft'?['generate-plan','Generate plan',GitFork]:current==='Awaiting Approval'?(pending?['approve','Approve campaign',ShieldCheck]:ready?['request-approval','Request approval',ShieldCheck]:null):current==='Approved'||current==='Scheduled'?['start',cp.environment==='simulation'?'Start simulation':'Start publishing',Radio]:current==='Running'?['pause','Pause campaign',null]:current==='Paused'?['resume','Resume campaign',Radio]:null;
+  if(cp.environment!==env)return <Panel><Empty title="Different environment" text={'This campaign belongs to '+cp.environment+'. Switch environments or return to your campaign list.'}/><div className="panel-body"><Button onClick={()=>go('/campaigns')}>Campaigns</Button></div></Panel>;
+  const current=cp.state, run=cp.run?.status==='Superseded'?null:cp.run;
+  const {actions}=cp.workflow;
+  const command=actions.includes('schedule')&&cp.story.posts.length?'schedule':actions[0];
+  const emptyDraft=current==='Draft'&&!cp.account_ids.length&&!cp.story.posts.length;
+  const primary=!emptyDraft&&{
+    'generate-plan':['Generate plan',GitFork],
+    'request-approval':['Request approval',ShieldCheck],
+    approve:['Approve campaign',ShieldCheck],
+    start:[cp.environment==='simulation'?'Start simulation':'Start publishing',Radio],
+    schedule:['Schedule posts',CalendarDays],
+    pause:['Pause campaign',Pause],
+    resume:['Resume campaign',Radio],
+  }[command];
   const done=cp.jobs.filter(j=>j.state==='Verified').length;
   const pct=cp.jobs.length?Math.round(done/cp.jobs.length*100):0;
   async function action(name,data={}){
     if((name==='start'||name==='schedule')&&cp.environment==='live'&&!data.confirm){setConfirm(name);return;}
     setWorking(true);
-    try{const next=await api('/campaigns/'+cid+'/'+name,'POST',data);invalidate();setConfirm('');toast(name==='generate-plan'?'Planning run queued.':name==='duplicate'?'Campaign duplicated.':'Campaign updated.');
+    try{const next=await api('/campaigns/'+cid+'/'+name,'POST',{...data,run_id:cp.run?.id??null});invalidate();setConfirm('');toast(name==='generate-plan'?'Planning run queued.':name==='duplicate'?'Campaign duplicated.':'Campaign updated.');
       if(name==='duplicate')go('/campaigns/'+next.id);
       if(name==='archive')go('/campaigns');
-      if(name==='generate-plan')go('/campaigns/'+cid+'/Strategy');
+      if(name==='generate-plan'&&tab!=='Storyboard')go('/campaigns/'+cid+'/Strategy');
     }catch(err){toast(err.message,true);}finally{setWorking(false);}
   }
-  const onTab=value=>go('/campaigns/'+cid+(value==='Overview'?'':'/'+value));
   return <>
-    <button className="text-button back-link" onClick={()=>go('/campaigns')}><ArrowLeft size={15}/> Campaigns</button>
-    <PageHead title={cp.name} description={<span>{cp.brand} <span className="muted">·</span> <span className="mono">{cp.id}</span> <span className="muted">·</span> {cp.environment==='simulation'?'Simulation':'Live Instagram'}</span>} actions={<><Badge>{current}</Badge>{mayEdit&&<Button onClick={()=>onEdit(cp)}>Edit campaign</Button>}{primary&&<Button icon={primary[2]} tone="primary" disabled={working} onClick={()=>action(primary[0])}>{primary[1]}</Button>}</>}/>
-    <Tabs values={DETAIL_TABS} value={tab} onChange={onTab}/>
+    <CampaignHeader {...{cp,tab,run,working,primary,command,action,onEdit,starred,toggleStar}}/>
+    {error&&<div className="notice warning" role="alert">Could not refresh campaign. Status may be out of date.</div>}
+    {['Storyboard','Timeline','Agents'].includes(tab)&&<Storyboard {...{cp,tab,invalidate,toast,onJob,onAsset}}/>}
     {tab==='Overview'&&<div className="split">
-      <Panel title="Campaign brief" subtitle={cp.objective}><div className="panel-body"><p className="brief">{cp.brief}</p><Definition entries={[[ 'Budget',money(cp.budget,cp.currency)],['Publication type',cp.options.publication_type==='unpaid_editorial'?'Unpaid editorial':'Sponsored / commercial'],['Participating accounts',cp.account_ids.length],['Linked creative assets',cp.assets.length],['Publication window',date(cp.starts)+' – '+date(cp.ends)],['Preferred markets',cp.audience.markets?.join(', ')||'Any market']]}/></div></Panel>
-      <Panel title="Execution readiness"><div className="panel-body"><div className="readiness"><strong>{pct}%</strong><span>{done} of {cp.jobs.length} jobs verified</span></div><div className="progress"><i style={{width:pct+'%'}}/></div><div className="stack compact-stack">
-        {current==='Approved'&&<Button icon={CalendarDays} onClick={()=>action('schedule')}>Schedule publications</Button>}
+      <Panel title="Campaign brief" subtitle={cp.objective}><div className="panel-body"><p className="brief">{cp.brief}</p><Definition entries={[[ 'Budget',money(cp.budget,cp.currency)],['Publication type',cp.options.publication_type==='unpaid_editorial'?'Unpaid editorial':'Sponsored / commercial'],['Participating accounts',new Set([...cp.account_ids,...cp.story.posts.map(p=>p.account_id)]).size],['Linked creative assets',new Set([...cp.assets.map(a=>a.id),...cp.story.posts.map(p=>p.asset_id).filter(Boolean)]).size],['Publication window',date(cp.starts)+' – '+date(cp.ends)],['Preferred markets',cp.audience.markets?.join(', ')||'Any market']]}/></div></Panel>
+      <Panel title="Publication progress"><div className="panel-body">{cp.jobs.length?<><div className="readiness"><strong>{pct}%</strong><span>{done} of {cp.jobs.length} jobs verified</span></div><div className="progress"><i style={{width:pct+'%'}}/></div></>:<p className="muted">{run?.output.count||0} proposed · No jobs queued</p>}<div className="stack compact-stack">
+        {actions.includes('schedule')&&<Button icon={CalendarDays} onClick={()=>action('schedule')}>Schedule publications</Button>}
         <LinkButton icon={Download} href={API+'/analytics/campaigns/'+cid+'/export?format=csv'}>Export campaign CSV</LinkButton>
         <LinkButton href={API+'/analytics/campaigns/'+cid+'/export'} target="_blank" rel="noreferrer">Open campaign report</LinkButton>
-        <Button icon={Copy} disabled={working} onClick={()=>action('duplicate')}>Duplicate campaign</Button>
-        {['Draft','Cancelled','Completed','Failed'].includes(current)&&<Button disabled={working} onClick={()=>action('archive')}>Archive campaign</Button>}
-        {['Draft','Awaiting Approval','Approved','Running','Paused','Scheduled'].includes(current)&&<Button tone="danger" onClick={()=>setConfirm('cancel')}>Cancel campaign</Button>}
+        <Button icon={Copy} disabled={working} onClick={()=>action('duplicate')}>Duplicate brief</Button>
+        {actions.includes('archive')&&<Button disabled={working} onClick={()=>action('archive')}>Archive campaign</Button>}
+        {actions.includes('cancel')&&<Button tone="danger" onClick={()=>setConfirm('cancel')}>Cancel campaign</Button>}
       </div></div></Panel>
-      <Panel title="Campaign assistant" subtitle="Answers from workspace records" className="full-width"><form className="panel-body inline" onSubmit={async e=>{e.preventDefault();try{setAnswer((await api('/assistant/query','POST',{campaign_id:cid,query})).answer);}catch(err){setAnswer(err.message);}}}><input aria-label="Campaign question" value={query} onChange={e=>setQuery(e.target.value)} required placeholder="How much budget remains?"/><Button type="submit">Ask</Button></form>{answer&&<p className="assistant-answer">{answer}</p>}</Panel>
+      <Panel title="Campaign assistant" subtitle="Answers from workspace records" className="full-width"><form className="panel-body inline" onSubmit={async e=>{e.preventDefault();try{setAnswer((await api('/assistant/query','POST',{campaign_id:cid,query})).answer);}catch(err){setAnswer(err.message);}}}><input aria-label="Campaign question" value={query} onChange={e=>setQuery(e.target.value)} required placeholder="What’s next? Which accounts were excluded?"/><Button type="submit">Ask</Button></form>{answer&&<p className="assistant-answer">{answer}</p>}</Panel>
     </div>}
-    {tab==='Strategy'&&<div className="split"><Panel title="Campaign plan" subtitle={run?'Version '+run.version:'Generate a deterministic campaign plan'} action={current==='Awaiting Approval'&&<Button icon={GitFork} disabled={working} onClick={()=>action('generate-plan')}>Regenerate</Button>}><div className="panel-body">{run?<PlanSummary run={run} currency={cp.currency}/>:<Empty icon={GitFork} title="No plan generated"/>}</div></Panel><Panel title="Specialist decisions"><AgentSteps run={run}/></Panel></div>}
+    {tab==='Strategy'&&<div className="split"><Panel title="Campaign plan" subtitle={run?'Version '+run.version:'Generate a deterministic campaign plan'} action={actions.includes('generate-plan')&&run&&<Button icon={GitFork} disabled={working} onClick={()=>action('generate-plan')}>Regenerate</Button>}><div className="panel-body">{run?<PlanSummary run={run} currency={cp.currency}/>:<Empty icon={GitFork} title="No plan generated"/>}</div></Panel><Panel title="Specialist decisions"><AgentSteps run={run}/></Panel></div>}
     {tab==='Distribution'&&<Panel title="Proposed creative assignments" subtitle={cp.assignments.length+' assignments in the latest plan'}>{cp.assignments.length?<DataTable columns={['Creator','Market','Creative','Format','Compensation']}>{cp.assignments.map(a=><tr key={a.id}><td>@{a.handle}</td><td>{a.market}</td><td>{a.asset}</td><td>{a.format}</td><td className="mono">{money(a.fee,cp.currency)}</td></tr>)}</DataTable>:<Empty title="No assignments" text="Generate a campaign plan to match approved assets and accounts."/>}</Panel>}
     {tab==='Creatives'&&<Panel title="Campaign creatives">{cp.assets.length?<div className="asset-grid panel-body">{cp.assets.map(a=><button className="asset-card" key={a.id} onClick={()=>onAsset(a.id)}><AssetPreview asset={a} small/><div><strong>{a.name}</strong><Badge>{a.status}</Badge></div></button>)}</div>:<Empty title="No creatives attached"/>}</Panel>}
     {tab==='Schedule'&&<PublicationSchedule assignments={cp.assignments} jobs={cp.jobs} onJob={onJob} onAsset={onAsset}/>}

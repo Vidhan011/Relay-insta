@@ -1,280 +1,373 @@
-"""Meta Instagram adapters for Unified Login and direct Instagram Login."""
+"""Instagram private-API adapter (instagrapi).
+
+Replaces the official Graph API integration entirely.
+
+- Connect accounts with an Instagram username + password; the instagrapi
+  session state (device, uuids, cookies) is Fernet-encrypted and stored in
+  the connections table alongside the password.
+- instagrapi reuses its saved session on each call; if Instagram rotates the
+  session during login the refreshed settings are encrypted and written back.
+- Posting and commenting act as the logged-in account. No public media URL,
+  no signed-JPEG gateway, no OAuth redirect. Comment-by-link works on public
+  posts.
+
+Instagram's private API is used against the Instagram Terms of Service; the
+private API can rate-limit or block accounts. Keep automated volume low,
+persist the saved device/session per account (RELAY does), and expect to
+re-authenticate when Instagram asks for a challenge or a new device check.
+"""
+import json
 import logging
 import os
 import re
-from datetime import datetime, timezone
-from urllib.parse import urlencode, urlparse
 
-import httpx
+from .db import db, stamp
 
-from .db import load, now, stamp
-from .workflow import SCOPE, UNIFIED_SCOPE
+SCOPE = "instagram_content_publish"
+LOGIN_METHOD = "instagram"  # connections created by tokens.connect_password (username + password)
+BROWSER_LOGIN_METHOD = "browser"  # connections created by a manual sign-in in RELAY's browser (relay.igbrowser)
+LEGACY_MESSAGE = ("This account was connected with the old Meta login, which RELAY no longer uses. "
+                  "Reconnect it under Integrations → Instagram (sign in with the browser, or use the username and password).")
 
-BASIC = "instagram_business_basic"
-INSIGHTS = "instagram_business_manage_insights"
-UNIFIED_BASIC = "instagram_basic"
-UNIFIED_INSIGHTS = "instagram_manage_insights"
-logging.getLogger("httpx").setLevel(logging.WARNING)
-logging.getLogger("httpcore").setLevel(logging.WARNING)
+LOG = logging.getLogger("relay.meta")
 
-def login_method():
-    return os.getenv("META_LOGIN_METHOD","instagram")
-
-def granted_publish_scope(method):
-    return UNIFIED_SCOPE if method=="unified" else SCOPE
 
 class ProviderError(Exception):
+    """Instagram rejected the request, or the outcome is unknown.
+
+    uncertain=True means the request was sent and the outcome is not
+    confirmable from the response; such items are quarantined and never
+    auto-retried.
+    """
     def __init__(self, message, transient=False, uncertain=False, diagnostics=None):
         super().__init__(message)
         self.transient = transient
         self.uncertain = uncertain
         self.diagnostics = diagnostics or {}
 
+
 def cipher():
     from cryptography.fernet import Fernet
-    return Fernet(os.environ["META_TOKEN_KEY"].encode())
+    try:
+        return Fernet(os.environ["META_TOKEN_KEY"].encode())
+    except KeyError:
+        raise ProviderError("Set META_TOKEN_KEY (a Fernet key) in the server environment first.") from None
+    except Exception:
+        raise ProviderError("META_TOKEN_KEY is not a valid Fernet key.") from None
+
 
 def configured():
-    if not all(os.getenv(k) for k in ("META_APP_ID","META_APP_SECRET","META_REDIRECT_URI","META_TOKEN_KEY","META_GRAPH_VERSION")):
-        return False
-    if login_method() not in ("instagram","unified"):
-        return False
-    if login_method()=="unified" and not os.getenv("META_CONFIG_ID","").isdigit():
-        return False
-    try:
-        redirect=urlparse(os.environ["META_REDIRECT_URI"])
-        if redirect.scheme!="https" or not redirect.hostname or redirect.username or redirect.password or redirect.query or redirect.fragment:
-            return False
-    except ValueError:
-        return False
-    if not re.fullmatch(r"v\d+\.\d+",os.environ["META_GRAPH_VERSION"]):
-        return False
+    """Enough configuration to store credentials: a valid Fernet key and instagrapi."""
     try:
         cipher()
-    except (ImportError,ValueError):
+        import instagrapi  # noqa: F401
+    except Exception:
         return False
     return True
 
-def authorize_url(state):
-    if login_method()=="unified":
-        return "https://www.facebook.com/dialog/oauth?"+urlencode({
-            "client_id":os.environ["META_APP_ID"],
-            "config_id":os.environ["META_CONFIG_ID"],
-            "redirect_uri":os.environ["META_REDIRECT_URI"],
-            "response_type":"code","display":"popup","override_default_response_type":"true","prompt":"login","state":state})
-    scopes=[BASIC,SCOPE]
-    if os.getenv("META_REQUEST_INSIGHTS")=="1":
-        scopes.append(INSIGHTS)
-    return "https://www.instagram.com/oauth/authorize?"+urlencode({
-        "client_id":os.environ["META_APP_ID"],"redirect_uri":os.environ["META_REDIRECT_URI"],
-        "response_type":"code","scope":",".join(scopes),"state":state,"enable_fb_login":"0"})
 
-def error_diagnostics(detail,status,token,params,data):
-    known=[token,os.getenv("META_APP_SECRET")]
-    for fields in (params,data):
-        if isinstance(fields,dict):
-            known.extend(fields.get(key) for key in ("access_token","input_token","client_secret","code","image_url"))
-    record={"http_status":status}
-    for field in ("code","error_subcode","is_transient"):
-        value=detail.get(field)
-        if type(value) is (bool if field=="is_transient" else int):
-            record[field]=value
-    trace=detail.get("fbtrace_id")
-    if isinstance(trace,str) and re.fullmatch(r"[A-Za-z0-9_-]{5,100}",trace):
-        record["fbtrace_id"]=trace
-    for field in ("type","message","error_user_title","error_user_msg"):
-        value=detail.get(field)
-        if not isinstance(value,str):
-            continue
-        for item in known:
-            if isinstance(item,str) and item:
-                value=value.replace(item,"[redacted]")
-        value=re.sub(r"https?://[^\s<>]+","[URL redacted]",value,flags=re.I)
-        value=re.sub(r"(?i)\b(?:access_token|input_token|client_secret|sig|x-amz-signature)=\S+","[redacted]",value)
-        value=re.sub(r"(?i)\bbearer\s+[^\s,;]+","Bearer [redacted]",value)
-        record[field]=" ".join(value.split())[:600]
-    if record.get("error_subcode")==2207052:
-        record["remediation"]="Verify the signed JPEG is reachable without cookies and restore the HTTPS media origin if it is down."
-    elif record.get("code")==9004:
-        record["remediation"]="Check whether Meta can fetch the signed JPEG and verify that the response contains a valid Instagram image."
-    return record
+def publishing_configured():
+    return configured()
 
-def request(method,url,token=None,params=None,data=None,uncertain=False):
-    try:
-        response=httpx.request(method,url,params=params,data=data,headers={"Authorization":"Bearer "+token} if token else None,timeout=12)
-        body=response.json()
-    except (httpx.HTTPError,ValueError):
-        raise ProviderError("Meta response unavailable.",transient=True,uncertain=uncertain) from None
-    if not isinstance(body,dict) or response.status_code>=400 or "error" in body or "error_type" in body:
-        detail=body.get("error",{}) if isinstance(body,dict) else {}
-        detail=detail if isinstance(detail,dict) else {}
-        code=detail.get("code")
-        if type(code) is not int:
-            code=response.status_code
-        retry=response.status_code in (429,500,502,503,504) or detail.get("is_transient") is True
-        information=error_diagnostics(detail,response.status_code,token,params,data)
-        explanation=information.get("error_user_msg") or information.get("message")
-        message=f"Meta rejected the request (code {code})."
-        if explanation:
-            message+=" "+explanation
-        raise ProviderError(message,retry,uncertain and response.status_code>=500,information)
-    return body
 
-def graph(method,path,token,params=None,data=None,uncertain=False,*,login="instagram"):
-    host="graph.facebook.com" if login=="unified" else "graph.instagram.com"
-    return request(method,f"https://{host}/{os.environ['META_GRAPH_VERSION']}/{path.lstrip('/')}",token,params,data,uncertain)
+def legacy(connection):
+    """A connection whose token is an old Meta OAuth token, not an Instagram password."""
+    return bool(connection) and connection.get("login_method") not in (LOGIN_METHOD, BROWSER_LOGIN_METHOD)
 
-def exchange(code):
-    token=request("POST","https://api.instagram.com/oauth/access_token",data={
-        "client_id":os.environ["META_APP_ID"],"client_secret":os.environ["META_APP_SECRET"],
-        "grant_type":"authorization_code","redirect_uri":os.environ["META_REDIRECT_URI"],"code":code})
-    short=token.get("access_token")
-    if not short:
-        raise ProviderError("Meta did not return an access token.")
-    scopes=token.get("permissions",[])
-    if isinstance(scopes,str):
-        scopes=[v.strip() for v in scopes.split(",")]
-    if not isinstance(scopes,list) or BASIC not in scopes:
-        raise ProviderError("Meta did not confirm basic account permission.")
-    long=request("GET","https://graph.instagram.com/access_token",params={
-        "grant_type":"ig_exchange_token","client_secret":os.environ["META_APP_SECRET"],"access_token":short})
-    access=long.get("access_token")
-    expires=long.get("expires_in")
-    if not access or not isinstance(expires,int) or expires<=0:
-        raise ProviderError("Meta did not confirm a long-lived connection.")
-    identity=graph("GET","me",access,params={"fields":"user_id,username,account_type,followers_count"})
-    external=str(identity.get("user_id") or token.get("user_id") or "")
-    if not re.fullmatch(r"\d+",external) or not identity.get("username"):
-        raise ProviderError("Meta did not verify the professional account.")
-    return identity, external, scopes, cipher().encrypt(access.encode()), stamp(expires)
 
-def unified_api(path,access,params=None):
-    return graph("GET",path,access,params=params,login="unified")
+def browser(connection):
+    """A connection that acts through a manually signed-in browser profile (relay.igbrowser)."""
+    return bool(connection) and connection.get("login_method") == BROWSER_LOGIN_METHOD
 
-def connection_expiry(debug,exchange_result):
-    timestamps=[]
-    for key in ("expires_at","data_access_expires_at"):
-        value=debug.get(key)
-        if type(value) is int and value>0:
-            try:
-                timestamps.append(datetime.fromtimestamp(value,timezone.utc).replace(microsecond=0))
-            except (ValueError,OverflowError,OSError):
-                raise ProviderError("Meta returned an invalid token expiration.") from None
-    lifetime=exchange_result.get("expires_in")
-    if type(lifetime) is int and lifetime>0:
-        try:
-            timestamps.append(now(lifetime))
-        except OverflowError:
-            raise ProviderError("Meta returned an invalid token lifetime.") from None
-    if not timestamps:
-        if debug.get("expires_at")==0 or lifetime==0:
-            return "9999-12-31T23:59:59+00:00"
-        raise ProviderError("Meta did not confirm the token lifetime.")
-    earliest=min(timestamps)
-    if earliest<=now():
-        raise ProviderError("Meta returned an expired access token.")
-    return earliest.isoformat()
 
-def assigned_instagram_accounts(access):
-    params={"fields":"id,username","limit":100}
-    for _ in range(10):
-        page=unified_api("me/assigned_instagram_accounts",access,params)
-        profiles=page.get("data")
-        if not isinstance(profiles,list):
-            raise ProviderError("Meta did not return the shared Instagram accounts.")
-        yield from (profile for profile in profiles if isinstance(profile,dict))
-        paging=page.get("paging",{})
-        after=paging.get("cursors",{}).get("after")
-        if not paging.get("next") or not after:
-            return
-        params={**params,"after":after}
+def _ops():
+    from .igbrowser import ops
+    return ops
 
-def exchange_unified(code):
-    app_id=os.environ["META_APP_ID"]
-    secret=os.environ["META_APP_SECRET"]
-    result=unified_api("oauth/access_token",None,{"client_id":app_id,"client_secret":secret,
-        "redirect_uri":os.environ["META_REDIRECT_URI"],"code":code})
-    access=result.get("access_token")
-    if not isinstance(access,str) or not access:
-        raise ProviderError("Meta did not return a Unified Login access token.")
-    token=unified_api("debug_token",app_id+"|"+secret,{"input_token":access}).get("data",{})
-    if not isinstance(token,dict) or token.get("is_valid") is not True or str(token.get("app_id"))!=app_id:
-        raise ProviderError("Meta could not verify the Unified Login token for this app.")
-    scopes=token.get("scopes")
-    if not isinstance(scopes,list) or not all(isinstance(scope,str) for scope in scopes) or UNIFIED_BASIC not in scopes:
-        raise ProviderError("Meta did not grant instagram_basic. Check the login configuration.")
-    expiry=connection_expiry(token,result)
-    portfolio=unified_api("me",access,{"fields":"client_business_id"})
-    business_id=str(portfolio.get("client_business_id",""))
-    if not business_id.isdigit():
-        raise ProviderError("Meta did not return a business portfolio ID.")
-    target=os.getenv("META_EXPECTED_IG_USERNAME","").strip().lstrip("@").casefold()
-    selected={}
-    for profile in assigned_instagram_accounts(access):
-        external=str(profile.get("id",""))
-        username=profile.get("username")
-        if external.isdigit() and isinstance(username,str) and username.strip() and (not target or username.casefold()==target):
-            selected[external]=username
-    if not selected:
-        raise ProviderError("Meta did not share the expected Instagram account. Check the selected business portfolio and account.")
-    encrypted=cipher().encrypt(access.encode())
-    allowed={UNIFIED_BASIC,UNIFIED_SCOPE,UNIFIED_INSIGHTS}
-    targets_by_scope={}
-    for grant in token.get("granular_scopes") or []:
-        if isinstance(grant,dict) and grant.get("scope") in allowed and isinstance(grant.get("target_ids"),list):
-            targets_by_scope.setdefault(grant["scope"],set()).update(map(str,grant["target_ids"]))
-    connections=[]
-    for external,username in selected.items():
-        granted={scope for scope in set(scopes)&allowed if not targets_by_scope.get(scope)
-                 or targets_by_scope[scope].intersection((external,business_id))}
-        if UNIFIED_BASIC in granted:
-            profile={"username":username,"business_id":business_id,"config_id":os.environ["META_CONFIG_ID"]}
-            connections.append((profile,external,sorted(granted),encrypted,expiry))
-    if not connections:
-        raise ProviderError("Meta did not grant profile access for the selected Instagram accounts.")
-    return connections
-
-def exchange_accounts(code):
-    return exchange_unified(code) if login_method()=="unified" else [exchange(code)]
-
-def account_profile(account,connection):
-    access=credential(connection)
-    if connection["login_method"]=="unified":
-        profile=unified_api(account["external_id"],access,{"fields":"id,username,followers_count"})
-        if str(profile.get("id"))!=account["external_id"]:
-            raise ProviderError("Meta could not verify access to this Instagram account.")
-        return profile
-    return graph("GET","me",access,params={"fields":"user_id,username,followers_count"})
 
 def credential(connection):
+    """Decrypt the stored Instagram password for a connection."""
+    if legacy(connection):
+        # Sending an OAuth token to Instagram as a password fails and, repeated, can lock the account.
+        raise ProviderError(LEGACY_MESSAGE)
     return cipher().decrypt(connection["token"]).decode()
 
-def create_container(account,token,url,caption,*,login="instagram"):
-    body=graph("POST",account+"/media",token,data={"image_url":url,"caption":caption},login=login)
-    if not str(body.get("id","")).isdigit():
-        raise ProviderError("Meta did not confirm a media container.")
-    return str(body["id"])
 
-def container_status(container,token,*,login="instagram"):
-    body=graph("GET",container,token,params={"fields":"status_code"},login=login)
-    return body.get("status_code")
-
-def publish(account,token,container,*,login="instagram"):
-    body=graph("POST",account+"/media_publish",token,data={"creation_id":container},uncertain=True,login=login)
-    if not str(body.get("id","")).isdigit():
-        raise ProviderError("Meta did not confirm the external media ID.",uncertain=True)
-    return str(body["id"])
-
-def verify(media,token,connection):
-    login=connection["login_method"]
-    body=graph("GET",media,token,params={"fields":"id,permalink"},login=login)
-    if str(body.get("id"))!=media:
-        raise ProviderError("Meta did not verify the published media ID.",uncertain=True)
-    if (UNIFIED_INSIGHTS if login=="unified" else INSIGHTS) not in load(connection["scopes"]):
-        return {}
+def _stored_settings(connection):
+    blob = connection.get("session")
+    if not blob:
+        return None
     try:
-        data=graph("GET",media+"/insights",token,params={"metric":"reach,total_interactions,views"},login=login).get("data",[])
-    except ProviderError:
-        return {}
-    return {m["name"]:m["values"][0]["value"] for m in data
-            if m.get("name") in ("reach","total_interactions","views") and m.get("values") and isinstance(m["values"][0].get("value"),int)}
+        return json.loads(cipher().decrypt(blob).decode())
+    except Exception:
+        return None
+
+
+def _persist_settings(account_id, settings):
+    if not settings:
+        return
+    try:
+        payload = cipher().encrypt(json.dumps(settings).encode())
+    except Exception:
+        LOG.warning("Could not encrypt instagrapi session for account %s", account_id)
+        return
+    with db(True) as c:
+        c.execute("UPDATE connections SET session=?,refresh_after=NULL,refreshed=?,refresh_error=NULL WHERE account_id=?",
+                  (payload, stamp(), account_id))
+
+
+_RELOGIN = ("ClientLoginRequired", "BadPassword", "BadCredentials", "LoginRequired", "ReloginAttemptExceeded")
+_TRANSIENT = ("ClientThrottledError", "PleaseWaitFewMinutes", "RateLimitError", "ClientConnectionError",
+              "ClientRequestTimeout", "ClientIncompleteReadError", "ClientGraphqlError")
+_CHALLENGE = ("ChallengeRequired", "TwoFactorRequired", "CheckpointRequired", "ChallengeRedirection")
+
+
+def _translate(exc, uncertain=False):
+    name = exc.__class__.__name__
+    if name in _CHALLENGE:
+        return ProviderError(f"Instagram asked this account for a security check ({name}). "
+                             "Resolve the check in the Instagram app on the account's device, then reconnect in RELAY.",
+                             uncertain=uncertain)
+    if name in _RELOGIN:
+        return ProviderError(f"Instagram rejected the login for this account ({name}). Reconnect the account with its current password.",
+                             uncertain=uncertain)
+    if name == "FeedbackRequired":
+        return ProviderError("Instagram refused the action (feedback_required). Stop Instagram activity on this account for a while before trying again.",
+                             transient=True, uncertain=uncertain)
+    if name == "CommentsDisabled":
+        return ProviderError("Comments are disabled on that post.", uncertain=uncertain)
+    if name == "MediaNotFound":
+        return ProviderError("That post was not found. It may be private, deleted, or the URL is wrong.", uncertain=uncertain)
+    if name in _TRANSIENT:
+        return ProviderError(f"Instagram is temporarily unavailable for this account ({name or 'rate limited'}). Try again later.",
+                             transient=True, uncertain=uncertain)
+    detail = str(exc).strip() if isinstance(exc, Exception) else ""
+    return ProviderError(f"Instagram request failed ({name}). {detail}".strip(),
+                         transient=name.startswith(("ClientConnection", "ClientRequest")),
+                         uncertain=uncertain)
+
+
+def client(account, connection):
+    """An authenticated instagrapi client for the account, with session reuse."""
+    from instagrapi import Client
+    if legacy(connection):
+        raise ProviderError(LEGACY_MESSAGE)
+    cl = Client()
+    stored = _stored_settings(connection)
+    if stored:
+        try:
+            cl.set_settings(stored)
+        except Exception:
+            LOG.warning("Stored instagrapi session for account %s is not reusable; falling back to password.", account["id"])
+    try:
+        cl.login(account["handle"], credential(connection))
+    except Exception as exc:
+        raise _translate(exc) from None
+    try:
+        if cl.get_settings() != stored:
+            _persist_settings(account["id"], cl.get_settings())
+    except Exception:
+        pass
+    return cl
+
+
+def user_id(cl):
+    pk = getattr(cl, "user_id", None)
+    if not pk:
+        raise ProviderError("Instagram did not return the account's user id.")
+    return str(pk)
+
+
+def connect(username, password, verification_code=""):
+    """Verify a username/password and return (identity, encrypted_password, encrypted_session)."""
+    from instagrapi import Client
+    username = (username or "").strip().lstrip("@")
+    if not re.fullmatch(r"[A-Za-z0-9._]{1,30}", username):
+        raise ProviderError("Enter a valid Instagram username.")
+    if not isinstance(password, str) or not password:
+        raise ProviderError("Enter the account's Instagram password.")
+    cl = Client()
+    try:
+        cl.login(username, password, verification_code=(verification_code or "").strip() or "")
+    except Exception as exc:
+        if exc.__class__.__name__ in ("TwoFactorRequired",) and not verification_code:
+            raise ProviderError("Instagram requires a two-factor code. Enter the 6-digit code from the account's authenticator app.") from None
+        raise _translate(exc) from None
+    pk = user_id(cl)
+    followers = None
+    try:
+        info = cl.user_info(int(pk) if pk.isdigit() else pk)
+        followers = getattr(info, "follower_count", None)
+    except Exception as exc:
+        LOG.warning("Could not read profile for @%s: %s", username, exc)
+    return ({"user_id": str(pk), "username": username, "followers_count": followers},
+            cipher().encrypt(password.encode()),
+            cipher().encrypt(json.dumps(cl.get_settings()).encode()))
+
+
+def account_profile(account, connection):
+    if browser(connection):
+        return _ops().account_profile(account, connection)
+    cl = client(account, connection)
+    pk = int(user_id(cl)) if user_id(cl).isdigit() else user_id(cl)
+    followers = None
+    try:
+        followers = getattr(cl.user_info(pk), "follower_count", None)
+    except Exception:
+        pass
+    return {"user_id": user_id(cl), "username": account["handle"], "followers_count": followers}
+
+
+def check_connection(account, connection):
+    if browser(connection):
+        return _ops().check_connection(account, connection)
+    cl = client(account, connection)
+    return {"username": account["handle"], "user_id": user_id(cl)}
+
+
+# ------------------------------------------------------------------- media
+
+def _full_id(media):
+    full = getattr(media, "id", None)
+    if full:
+        return str(full)
+    return str(getattr(media, "pk", ""))
+
+
+def _pk(media_id):
+    pk = str(media_id).split("_", 1)[0]
+    return int(pk) if pk.isdigit() else pk
+
+
+def list_media(account, connection, limit=12):
+    if browser(connection):
+        return _ops().list_media(account, connection, limit)
+    cl = client(account, connection)
+    pk = account.get("external_id") or user_id(cl)
+    pk = int(pk) if str(pk).isdigit() else pk
+    try:
+        medias = cl.user_medias(pk, amount=limit)
+    except Exception as exc:
+        raise _translate(exc) from None
+    items = []
+    for m in medias:
+        items.append({
+            "id": _full_id(m),
+            "caption": (getattr(m, "caption_text", "") or "")[:2200],
+            "permalink": f"https://www.instagram.com/p/{getattr(m, 'code', '')}/" if getattr(m, "code", None) else None,
+            "timestamp": str(getattr(m, "taken_at", "") or ""),
+            "media_type": getattr(m, "media_type", None),
+            "comments_count": getattr(m, "comment_count", None),
+        })
+    return items
+
+
+def create_media(account, connection, path, caption, *, alt_text="", ai_generated=False):
+    if browser(connection):
+        return _ops().create_media(account, connection, path, caption, alt_text=alt_text, ai_generated=ai_generated)
+    if str(path).lower().endswith(".mp4"):
+        raise ProviderError("Video publishing needs an account connected with browser sign-in.")
+    cl = client(account, connection)
+    extra_data = {}
+    if alt_text:
+        extra_data["custom_accessibility_caption"] = alt_text
+    if ai_generated:
+        extra_data["text_post_app_badge"] = 1  # best effort; Instagram decides the label
+    try:
+        media = cl.photo_upload(path, caption, extra_data=extra_data or None)
+    except Exception as exc:
+        raise _translate(exc, uncertain=True) from None
+    full = _full_id(media)
+    if not full:
+        raise ProviderError("Instagram did not confirm the published post.", uncertain=True)
+    return full
+
+
+def verify(media_id, account, connection):
+    if browser(connection):
+        return _ops().verify(media_id, account, connection)
+    cl = client(account, connection)
+    try:
+        info = cl.media_info(_pk(media_id))
+    except Exception as exc:
+        raise _translate(exc, uncertain=True) from None
+    code = getattr(info, "code", None)
+    return {"permalink": f"https://www.instagram.com/p/{code}/" if code else None}
+
+
+def media_info_by_url(account, connection, url):
+    """Resolve any public p/reel URL to (full media id, url, caption, owner handle)."""
+    if browser(connection):
+        return _ops().media_info_by_url(account, connection, url)
+    cl = client(account, connection)
+    try:
+        pk = cl.media_pk_from_url(url)
+        info = cl.media_info(int(pk) if str(pk).isdigit() else pk)
+    except Exception as exc:
+        raise _translate(exc) from None
+    full = _full_id(info)
+    user = getattr(info, "user", None)
+    return full, url, getattr(info, "caption_text", "") or "", (getattr(user, "username", "") or "")
+
+
+# ----------------------------------------------------------------- comments
+
+def list_comments(media_id, connection, limit=50, account=None):
+    if browser(connection):
+        return _ops().list_comments(media_id, connection, limit, account)
+    if account is None:
+        raise ProviderError("list_comments requires the account.")
+    cl = client(account, connection)
+    try:
+        comments = cl.media_comments(media_id, amount=limit)
+    except Exception as exc:
+        raise _translate(exc) from None
+    items = []
+    for c in comments:
+        user = getattr(c, "user", None)
+        replies = []
+        try:
+            for reply in cl.media_comment_replies(media_id, getattr(c, "pk", 0) or 0, amount=50):
+                ruser = getattr(reply, "user", None)
+                replies.append({"username": getattr(ruser, "username", "") or ""})
+        except Exception:
+            replies = []
+        items.append({
+            "id": str(getattr(c, "pk", "")),
+            "text": getattr(c, "text", "") or "",
+            "username": getattr(user, "username", "") or "",
+            "replies": replies,
+        })
+    return items
+
+
+def reply_comment(media_id, comment_id, message, connection, account=None):
+    if browser(connection):
+        return _ops().reply_comment(media_id, comment_id, message, connection, account)
+    if account is None:
+        raise ProviderError("reply_comment requires the account.")
+    cl = client(account, connection)
+    try:
+        result = cl.media_comment(media_id, message, replied_to_comment_id=int(comment_id))
+    except Exception as exc:
+        raise _translate(exc, uncertain=True) from None
+    pk = getattr(result, "pk", None)
+    if not pk:
+        raise ProviderError("Instagram did not confirm the reply.", uncertain=True)
+    return str(pk)
+
+
+def create_comment(media_id, message, connection, account=None):
+    if browser(connection):
+        return _ops().create_comment(media_id, message, connection, account)
+    if account is None:
+        raise ProviderError("create_comment requires the account.")
+    cl = client(account, connection)
+    try:
+        result = cl.media_comment(media_id, message)
+    except Exception as exc:
+        raise _translate(exc, uncertain=True) from None
+    pk = getattr(result, "pk", None)
+    if not pk:
+        raise ProviderError("Instagram did not confirm the comment.", uncertain=True)
+    return str(pk)

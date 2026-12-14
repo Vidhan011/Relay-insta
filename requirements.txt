@@ -1,6 +1,11 @@
 Flask==3.1.3
-Pillow==12.1.1
+Pillow==13.0.0
 cryptography==46.0.5
 httpx==0.28.1
 python-dotenv==1.2.2
 waitress==3.0.2
+anthropic==2.17.0
+PyYAML==6.0.2
+instagrapi>=3.2,<4
+# Browser-connected Instagram accounts (relay/igbrowser). After install: python -m playwright install chromium
+playwright==1.65.3

@@ -8,19 +8,19 @@ from collections import defaultdict, deque
 from threading import Lock
 from datetime import date, datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
-from urllib.parse import urlparse
 from pathlib import Path
 
 from dotenv import load_dotenv
 load_dotenv()
 
-from flask import Flask, abort, jsonify, redirect, render_template_string, request, send_from_directory, session
+from flask import Flask, abort, jsonify, render_template_string, request, send_from_directory, session
 from werkzeug.exceptions import HTTPException
 
-from . import media, meta
+from . import media, meta, storyboard
 from .db import MEDIA, ROOT, db, dump, emit, load, now, one, rows, set_setting, setting, stamp, uid
 from .seed import seed, seed_records
 from .openapi import spec
+from .lifecycle import lifecycle
 from .workflow import Rejected, assignments, campaign, finalize, get_job_list, last_run, supersede_plan, transition, validate_plan
 
 app=Flask(__name__,static_folder=None)
@@ -28,7 +28,6 @@ app.secret_key=os.getenv("RELAY_SESSION_KEY") or secrets.token_hex(32)
 app.config.update(MAX_CONTENT_LENGTH=media.SIZE+256*1024, SESSION_COOKIE_HTTPONLY=True,
                   SESSION_COOKIE_SAMESITE="Lax",SESSION_COOKIE_SECURE=os.getenv("RELAY_SECURE_COOKIE")=="1")
 API="/api/v1"
-IG_CALLBACK=API+"/integrations/instagram/callback"
 DIST=ROOT/"web/dist"
 LIMIT_LOCK=Lock()
 REQUESTS=defaultdict(deque)
@@ -62,8 +61,6 @@ def authenticate():
         enforce_limit("mutation",60,60)
     if not request.path.startswith(API) or request.path in (API+"/health",API+"/session"):
         return
-    if request.path==IG_CALLBACK and request.method in ("GET","HEAD") and not request.query_string:
-        return
     if os.getenv("RELAY_ACCESS_PASSWORD") and not session.get("auth"):
         raise Rejected("Sign in to open the workspace.",401)
     if request.method not in ("GET","HEAD","OPTIONS") and request.headers.get("X-Relay-Action")!="1":
@@ -74,7 +71,7 @@ def security(response):
     response.headers["X-Content-Type-Options"]="nosniff"
     response.headers["Referrer-Policy"]="no-referrer"
     response.headers["X-Frame-Options"]="DENY"
-    if request.path.startswith(API) or request.path.startswith("/meta-media"):
+    if request.path.startswith(API):
         response.headers["Cache-Control"]="no-store"
     return response
 
@@ -163,18 +160,25 @@ def login():
     return {"authenticated":not password or bool(session.get("auth")),"role":"Workspace operator","demo":not bool(password)}
 
 SUMMARY="""SELECT campaigns.*, brands.name brand,
-  (SELECT COUNT(*) FROM selections WHERE campaign_id=campaigns.id) account_count,
+  (SELECT COUNT(*) FROM (SELECT account_id FROM selections WHERE campaign_id=campaigns.id
+    UNION SELECT account_id FROM story_posts WHERE campaign_id=campaigns.id)) account_count,
+  (SELECT COUNT(*) FROM story_posts WHERE campaign_id=campaigns.id) story_count,
+  (SELECT COUNT(*) FROM assignments WHERE run_id=latest.id AND latest.status!='Superseded') proposed,
+  (SELECT COUNT(*) FROM jobs WHERE campaign_id=campaigns.id AND state IN ('Blocked','Unknown outcome','Failed')) exceptions,
+  (SELECT MIN(due) FROM jobs WHERE campaign_id=campaigns.id AND state IN ('Scheduled','Queued','Retry scheduled')) next_due,
+  latest.status plan_status,
   (SELECT COUNT(*) FROM jobs WHERE jobs.campaign_id=campaigns.id) jobs,
   (SELECT COUNT(*) FROM jobs WHERE jobs.campaign_id=campaigns.id AND jobs.state='Verified') published,
   (SELECT COALESCE(SUM(fee),0) FROM jobs JOIN assignments ON assignments.id=assignment_id WHERE jobs.campaign_id=campaigns.id AND jobs.state='Verified') spend
-  FROM campaigns JOIN brands ON brands.id=brand_id"""
+  FROM campaigns JOIN brands ON brands.id=brand_id
+  LEFT JOIN runs latest ON latest.id=(SELECT id FROM runs WHERE campaign_id=campaigns.id ORDER BY version DESC LIMIT 1)"""
 
 def campaign_rows(c,env):
     return rows(c,SUMMARY+" WHERE campaigns.environment=? AND campaigns.archived=0 ORDER BY CASE state WHEN 'Running' THEN 0 WHEN 'Scheduled' THEN 1 WHEN 'Awaiting Approval' THEN 2 ELSE 3 END, updated DESC",(env,))
 
 def campaign_input(c,data,cid=None):
     old=campaign(c,cid) if cid else None
-    if old and old["state"] not in ("Draft","Awaiting Approval"):
+    if old and "edit" not in lifecycle(old, None, [])["actions"]:
         raise Rejected("Only campaigns awaiting approval or in draft can be edited.")
     if cid:
         previous_accounts=[r["account_id"] for r in rows(c,"SELECT account_id FROM selections WHERE campaign_id=?",(cid,))]
@@ -190,6 +194,8 @@ def campaign_input(c,data,cid=None):
         data={**old,"account_ids":previous_accounts,"asset_ids":previous_assets,**data,"options":settings}
     name=short(data,"name",100,required=True)
     brand=pick(c,"brands",short(data,"brand_id",100,required=True))
+    if old and old["brand_id"] != brand["id"] and one(c, "SELECT id FROM story_posts WHERE campaign_id=?", (cid,)):
+        raise Rejected("Remove storyboard posts before changing brands.")
     objective=short(data,"objective",100,required=True)
     if objective not in OBJECTIVES:
         raise Rejected("Select a campaign objective.",400)
@@ -258,21 +264,31 @@ def campaign_detail(cid):
         with db(True) as c:
             return campaign_input(c,body(),cid)
     with db() as c:
+        c.execute("BEGIN")
         item=campaign(c,cid)
         run=last_run(c,cid)
         item.update(run=run,
                     account_ids=[r["account_id"] for r in rows(c,"SELECT account_id FROM selections WHERE campaign_id=?",(cid,))],
                     assets=rows(c,"SELECT assets.* FROM assets JOIN campaign_assets ON asset_id=id WHERE campaign_id=?",(cid,)),
-                    assignments=assignments(c,run["id"]) if run else [],
+                    assignments=assignments(c,run["id"]) if run and run["status"] != "Superseded" else [],
                     approvals=rows(c,"SELECT * FROM approvals WHERE campaign_id=? ORDER BY created DESC",(cid,)),
                     jobs=get_job_list(c,cid,item["environment"]),events=recent(c,item["environment"],cid))
+        item["story"] = storyboard.snapshot(c, item)
+        item["workflow"] = lifecycle(item, run, item["approvals"])
         return item
+
+@app.post(API+"/campaigns/<cid>/story")
+def story_action(cid):
+    return storyboard.change(cid, body(), short, parse_date)
+
 
 @app.post(API+"/campaigns/<cid>/<action>")
 def campaign_action(cid,action):
     data=body()
     with db(True) as c:
         cp=campaign(c,cid)
+        if action=="simulate-branch":
+            return storyboard.simulate_branch(c, cp, short(data, "job_id", required=True))
         if action=="duplicate":
             cp["name"]=(cp["name"][:90]+" · Copy").strip()
             cp["account_ids"]=[r["account_id"] for r in rows(c,"SELECT account_id FROM selections WHERE campaign_id=?",(cid,))]
@@ -305,9 +321,8 @@ def brands():
 @app.get(API+"/accounts")
 def account_list():
     with db() as c:
-        return jsonify(rows(c,"""SELECT CASE WHEN connections.expires<=? AND accounts.status='Ready'
-            THEN 'Expired' ELSE accounts.status END status,accounts.* FROM accounts LEFT JOIN connections ON account_id=accounts.id
-            WHERE environment=? AND accounts.status<>'Archived' ORDER BY name""",(stamp(),environment())))
+        return jsonify(rows(c,"""SELECT accounts.status,accounts.*,connections.refreshed FROM accounts LEFT JOIN connections ON account_id=accounts.id
+            WHERE environment=? AND accounts.status<>'Archived' ORDER BY name""",(environment(),)))
 
 @app.route(API+"/accounts/<aid>",methods=["GET","PATCH"])
 def account_detail(aid):
@@ -322,12 +337,10 @@ def account_detail(aid):
             c.execute("UPDATE accounts SET category=?,status=? WHERE id=?",(category,status,aid))
             emit(c,"integration" if item["environment"]=="live" else "account",f"Account updated · @{item['handle']}")
             item=pick(c,"accounts",aid)
-        connection=one(c,"SELECT scopes,expires FROM connections WHERE account_id=?",(aid,))
+        connection=one(c,"SELECT refreshed FROM connections WHERE account_id=?",(aid,))
         if connection:
-            item["scopes"]=load(connection["scopes"])
-            item["expires"]=connection["expires"]
-            if item["status"]=="Ready" and item["expires"]<=stamp():
-                item["status"]="Expired"
+            item["connected"]=True
+            item["refreshed"]=connection["refreshed"]
         item["assignments"]=rows(c,"SELECT campaigns.id,campaigns.name,campaigns.state FROM campaigns JOIN selections ON campaign_id=campaigns.id WHERE account_id=?",(aid,))
         return item
 
@@ -343,8 +356,8 @@ def account_action(aid,action):
         item=pick(c,"accounts",aid)
         connection=one(c,"SELECT * FROM connections WHERE account_id=?",(aid,))
     if action=="sync" and item["environment"]=="live":
-        if not connection or connection["expires"]<=stamp():
-            raise Rejected("Authorisation expired or unavailable.")
+        if not connection or not connection["token"]:
+            raise Rejected("Connect the account first.")
         info=meta.account_profile(item,connection)
         with db(True) as c:
             c.execute("UPDATE accounts SET followers=?,handle=? WHERE id=?",(info.get("followers_count",item["followers"]),info.get("username",item["handle"]),aid))
@@ -416,7 +429,9 @@ def revise_creative_terms(c,asset,terms):
         raise Rejected("Archived creatives cannot be edited.")
     if all(asset[key]==value for key,value in terms.items()):
         return
-    if one(c,"""SELECT campaigns.id FROM campaigns JOIN campaign_assets ON campaigns.id=campaign_id
+    if one(c,"""SELECT campaigns.id FROM campaigns JOIN
+                (SELECT campaign_id,asset_id FROM campaign_assets UNION SELECT campaign_id,asset_id FROM story_posts)
+                ON campaigns.id=campaign_id
                 WHERE asset_id=? AND campaigns.state='Planning'""",(asset["id"],)):
         raise Rejected("Wait for planning to finish before editing this creative.")
     if one(c,"""SELECT campaigns.id FROM campaigns JOIN assignments ON campaigns.id=campaign_id
@@ -424,7 +439,9 @@ def revise_creative_terms(c,asset,terms):
         raise Rejected("This creative is assigned to an approved or active campaign. Create a new creative version to edit its terms.")
     c.execute("""UPDATE assets SET rights_basis=?,rights_until=?,disclosure_mode=?,disclosure=?,status='Draft' WHERE id=?""",
               (terms["rights_basis"],terms["rights_until"],terms["disclosure_mode"],terms["disclosure"],asset["id"]))
-    linked=rows(c,"""SELECT campaigns.id,campaigns.options FROM campaigns JOIN campaign_assets ON campaigns.id=campaign_id
+    linked=rows(c,"""SELECT campaigns.id,campaigns.options FROM campaigns JOIN
+                (SELECT campaign_id,asset_id FROM campaign_assets UNION SELECT campaign_id,asset_id FROM story_posts)
+                ON campaigns.id=campaign_id
                     WHERE asset_id=? AND campaigns.state IN ('Draft','Awaiting Approval') AND campaigns.archived=0""",(asset["id"],))
     for item in linked:
         options=load(item["options"])
@@ -499,25 +516,6 @@ def asset_file(aid):
     with db() as c:
         return serve_media(pick(c,"assets",aid))
 
-@app.get("/meta-media/<aid>")
-def public_media(aid):
-    key=request.args.get("request","")
-    if not media.valid_signature(aid,request.args.get("expires"),request.args.get("sig"),key):
-        abort(404)
-    with db() as c:
-        asset=one(c,"SELECT * FROM assets WHERE id=?",(aid,))
-    if asset and asset["media_type"]=="image/jpeg" and asset["status"]=="Approved" and (MEDIA/asset["file"]).is_file():
-        response=serve_media(asset,True)
-    else:
-        response=app.response_class(status=404)
-    if key:
-        agent=request.headers.get("User-Agent","").lower()
-        requester="Meta" if any(name in agent for name in ("facebookexternal","meta-external","facebookcatalog")) else "other"
-        with db(True) as c:
-            c.execute("INSERT INTO media_fetches(request_key,method,status,requester,created) VALUES (?,?,?,?,?)",
-                      (key,request.method,response.status_code,requester,stamp()))
-    return response
-
 def recent(c,env,cid=None,limit=70):
     return rows(c,"""SELECT events.*,campaigns.name campaign FROM events LEFT JOIN campaigns ON campaigns.id=campaign_id
         WHERE (campaigns.environment=? OR (campaign_id IS NULL AND ((?='simulation' AND kind<>'integration') OR (?='live' AND kind='integration'))))
@@ -536,7 +534,7 @@ def jobs():
 def live_retry_allowed(job,cp):
     return (cp["environment"]=="live" and cp["state"] in ("Failed","Running")
             and job["state"]=="Failed" and not job["publish_started"]
-            and not job["container_id"] and not job["external_id"])
+            and not job["external_id"])
 
 @app.get(API+"/jobs/<jid>")
 def job_detail(jid):
@@ -548,8 +546,6 @@ def job_detail(jid):
         job["attempts"]=rows(c,"SELECT * FROM attempts WHERE job_id=? ORDER BY number DESC",(jid,))
         for attempt in job["attempts"]:
             attempt["diagnostics"]=load(attempt["diagnostics"]) if attempt["diagnostics"] else None
-            attempt["media_fetches"]=rows(c,"SELECT method,status,requester,created FROM media_fetches WHERE request_key=? ORDER BY id DESC LIMIT 20",
-                                          (f"{jid}.{attempt['number']}",))
         return job
 
 @app.post(API+"/jobs/<jid>/<action>")
@@ -560,7 +556,7 @@ def job_action(jid,action):
         if action=="retry" and job["state"]=="Failed" and cp["state"] in ("Failed","Running"):
             if cp["environment"]=="live":
                 if not live_retry_allowed(job,cp):
-                    raise Rejected("Check the publication in Meta before retrying. A container, publish attempt, or external post is already recorded.")
+                    raise Rejected("Check the publication in Instagram before retrying. A container, publish attempt, or external post is already recorded.")
                 if body().get("confirm")!="PUBLISH LIVE" or os.getenv("META_LIVE_ENABLED")!="1":
                     raise Rejected("Live retry requires PUBLISH LIVE confirmation and live publishing enabled.")
                 if cp["archived"] or (cp["ends"] and cp["ends"]<stamp()):
@@ -602,25 +598,36 @@ def run_detail(rid):
 def assist():
     data=body()
     with db() as c:
-        cp=campaign(c,short(data,"campaign_id"))
-        run=last_run(c,cp["id"])
-        query=short(data,"query",500,required=True).lower()
-        jobs=get_job_list(c,cp["id"],cp["environment"])
-        if any(term in query for term in ("fail","job","publish")):
-            exceptions=[f"@{j['handle']}: {j['state']} — {j['error'] or 'See job'}" for j in jobs if j["state"] in ("Failed","Blocked","Unknown outcome","Retry scheduled")]
-            return {"answer":"\n".join(exceptions) if exceptions else f"{sum(j['state']=='Verified' for j in jobs)} verified publications. No job exceptions found."}
-        if not run or run["status"]=="Queued":
-            return {"answer":"Generate and review a campaign plan first."}
+        c.execute("BEGIN")
+        cp = campaign(c, short(data, "campaign_id"))
+        run = last_run(c, cp["id"])
+        approvals = rows(c, "SELECT * FROM approvals WHERE campaign_id=? ORDER BY created DESC", (cp["id"],))
+        guidance = lifecycle(cp, run, approvals)["guidance"]
+        query = short(data, "query", 500, required=True).lower()
+        if any(term in query for term in ("next", "status", "what should", "approv", "block", "missing")):
+            blockers = run["output"].get("blockers", []) if run and run["status"] == "Blocked" else []
+            return {"answer": " ".join([guidance, *blockers])}
+        if any(term in query for term in ("result", "reach", "impressions")):
+            stats = analytics(c, cp["environment"], cp["id"], 90)
+            return {"answer": f"Last 90 days · {cp['environment']} · {stats['published']} verified publications, "
+                    f"{stats['metrics'].get('reach', 'unavailable')} reach, "
+                    f"{stats['metrics'].get('impressions', 'unavailable')} impressions."}
+        if any(term in query for term in ("fail", "job", "publish", "retry")):
+            jobs = get_job_list(c, cp["id"], cp["environment"])
+            exceptions = [f"@{j['handle']}: {j['state']} — {j['error'] or 'See job'}" for j in jobs
+                          if j["state"] in ("Failed", "Blocked", "Unknown outcome", "Retry scheduled")]
+            return {"answer": "\n".join(exceptions) if exceptions else
+                    f"{sum(j['state']=='Verified' for j in jobs)} verified publications. {guidance}"}
+        if not run or run["status"] in ("Queued", "Superseded"):
+            return {"answer": guidance}
         if "budget" in query:
             return {"answer":f"Remaining plan budget: {cp['currency']} {run['output']['remaining']/100:,.2f}."}
-        blockers=run["output"].get("blockers",[])
-        if any(term in query for term in ("block","approv","missing")):
-            pending=sum(a["status"]=="Pending" for a in rows(c,"SELECT status FROM approvals WHERE campaign_id=?",(cp["id"],)))
-            return {"answer":"; ".join(blockers) if blockers else f"No planning blockers. {pending} campaign approval requests pending."}
-        if any(term in query for term in ("result","reach","impressions")):
-            stats=analytics(c,cp["environment"],cp["id"],90)
-            return {"answer":f"{stats['metrics'].get('impressions','Unavailable')} impressions and {stats['published']} verified publications. Source: {cp['environment']}."}
-        return {"answer":f"{run['output'].get('count',0)} creators assigned. Eligible creators are ranked by market fit, language fit, then observed reach. Review Strategy for the specialist decisions."}
+        if any(term in query for term in ("creator", "account", "excluded", "match")):
+            matching = next((s["output"] for s in run["steps"] if s["agent"] == "Creator Matching"), {})
+            reasons = [f"{r['account']}: {r['reason']}" for r in matching.get("exclusions", [])]
+            return {"answer": " ".join([f"{run['output'].get('count', 0)} assignments. "
+                                        "Ranking uses market fit, language fit and reach.", *reasons])}
+        return {"answer": guidance}
 
 @app.get(API+"/approvals")
 def approval_list():
@@ -647,7 +654,7 @@ def analytics(c,env,cid=None,days=30):
     heartbeat=setting(c,"heartbeat")
     return {"environment":env,"network":network,"metrics":{r["name"]:r["value"] for r in totals},"series":series,"jobs":status,
             "published":published,"scheduled":sum(status.get(k,0) for k in ("Scheduled","Queued","Retry scheduled","Processing")),
-            "spend":spend,"active":active,"pending":pending,"heartbeat":heartbeat,"worker_online":heartbeat>=stamp(-9),
+            "spend":spend,"active":active,"pending":pending,"heartbeat":heartbeat,"worker_online":heartbeat>=stamp(-9),"worker_paused":setting(c,"worker_paused")=="1",
             "emergency":setting(c,"emergency")=="1","campaigns":campaign_rows(c,env),"events":recent(c,env,cid,12),"days":days}
 
 def period():
@@ -762,6 +769,10 @@ def reset_simulation():
     accounts="SELECT id FROM accounts WHERE environment='simulation'"
     with db(True) as c:
         c.execute(f"DELETE FROM events WHERE campaign_id IN ({simulations}) OR kind IN ('seed','simulation')")
+        c.execute(f"DELETE FROM engagement_items WHERE account_id IN ({accounts})")
+        c.execute(f"DELETE FROM engagement_posts WHERE account_id IN ({accounts})")
+        c.execute(f"UPDATE studio_drafts SET campaign_id=NULL WHERE campaign_id IN ({simulations})")
+        c.execute(f"UPDATE voice_profiles SET account_id=NULL WHERE account_id IN ({accounts})")
         for table,key,selection in [
             ("metrics","job_id",jobs),("attempts","job_id",jobs),("steps","run_id",runs),
             ("jobs","campaign_id",simulations),("assignments","campaign_id",simulations),("approvals","campaign_id",simulations),
@@ -797,65 +808,40 @@ def change_setting(key):
 @app.get(API+"/integrations/instagram/status")
 def integrations():
     with db() as c:
-        connections=rows(c,"""SELECT accounts.id,accounts.handle,accounts.name,accounts.status,connections.expires,connections.scopes,connections.login_method
+        connections=rows(c,"""SELECT accounts.id,accounts.handle,accounts.name,accounts.status,connections.refreshed,connections.refresh_error,connections.login_method,
+                        (SELECT handle FROM voice_profiles WHERE voice_profiles.account_id=accounts.id) voice_profile
                         FROM accounts JOIN connections ON account_id=accounts.id WHERE accounts.environment='live'""")
-        for connection in connections:
-            connection["scopes"]=load(connection["scopes"])
         return {"instagram":{"configured":meta.configured(),"live_enabled":os.getenv("META_LIVE_ENABLED")=="1",
-                            "media_configured":media.hosting_configured(),"connections":connections,
-                            "redirect_uri":os.getenv("META_REDIRECT_URI"),"graph_version":os.getenv("META_GRAPH_VERSION"),
-                            "login_method":meta.login_method(),"config_id":os.getenv("META_CONFIG_ID") if meta.login_method()=="unified" else None},
-                "model":os.getenv("RELAY_LLM_MODEL") if os.getenv("RELAY_LLM_KEY") else None}
+                            "connections":connections},
+                "model":studio_claude.MODEL if studio_claude.available() else None}
 
-@app.get(API+"/integrations/instagram/authorize")
-def authorize():
+@app.route(API+"/integrations/instagram/password",methods=["POST"])
+def connect_password():
+    data=body()
+    username=data.get("username"); password=data.get("password")
+    if not isinstance(username,str) or not isinstance(password,str):
+        raise Rejected("Provide the account username and password.",400)
+    verification=data.get("verification_code") if isinstance(data.get("verification_code"),str) else ""
+    aid=tokens.connect_password(username,password,verification)
+    with db() as c:
+        account=one(c,"SELECT id,handle,status FROM accounts WHERE id=?",(aid,))
+    return {"account":account},201
+
+@app.post(API+"/integrations/instagram/browser")
+def browser_signin_start():
+    body()
     if not meta.configured():
-        raise Rejected("Configure the Meta app, redirect and credential encryption key before connecting.")
-    if meta.login_method()=="unified":
-        origin=urlparse(os.environ["META_REDIRECT_URI"])
-        if request.host.casefold()!=origin.netloc.casefold():
-            return redirect(f"https://{origin.netloc}/#/integrations")
-    state=secrets.token_urlsafe(32)
-    sid=session.setdefault("oauth_sid",secrets.token_urlsafe(32))
-    with db(True) as c:
-        c.execute("DELETE FROM oauth_states WHERE expires<?",(stamp(),))
-        c.execute("INSERT INTO oauth_states VALUES (?,?,?)",(state,sid,stamp(600)))
-    return redirect(meta.authorize_url(state))
+        raise Rejected("Set META_TOKEN_KEY (a Fernet key) in the server environment first.")
+    from .igbrowser import signin
+    return {"token":signin.start()},202
 
-@app.get(IG_CALLBACK)
-def callback():
-    if not request.query_string:
-        return "RELAY Instagram OAuth callback is reachable. Start authorisation from RELAY."
-    state=request.args.get("state","")
-    with db(True) as c:
-        saved=one(c,"SELECT * FROM oauth_states WHERE state=?",(state,))
-        if not saved or saved["expires"]<stamp() or saved["session_id"]!=session.get("oauth_sid"):
-            raise Rejected("Invalid or expired Instagram authorisation state.",400)
-        c.execute("DELETE FROM oauth_states WHERE state=?",(state,))
-    code=request.args.get("code")
-    if not code:
-        raise Rejected("Instagram account authorisation was declined.",400)
-    method=meta.login_method()
-    records=meta.exchange_accounts(code)
-    with db(True) as c:
-        for profile,external,scopes,token,expiry in records:
-            handle=profile["username"]
-            existing=one(c,"SELECT id FROM accounts WHERE environment='live' AND external_id=?",(external,))
-            if not existing:
-                existing=one(c,"SELECT id FROM accounts WHERE environment='live' AND handle=? COLLATE NOCASE",(handle,))
-            aid=existing["id"] if existing else uid("ig")
-            status="Ready" if meta.granted_publish_scope(method) in scopes else "Review"
-            c.execute("""INSERT INTO accounts(id,environment,handle,name,market,category,language,followers,reach,fee,status,kind,external_id)
-                         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET
-                         handle=excluded.handle,name=excluded.name,status=excluded.status,external_id=excluded.external_id,
-                         followers=COALESCE(?,accounts.followers)""",
-                      (aid,"live",handle,handle,"Unspecified","Professional","Unspecified",profile.get("followers_count",0),0,0,status,"Professional",external,profile.get("followers_count")))
-            c.execute("""INSERT INTO connections(account_id,token,scopes,expires,login_method,business_id,config_id) VALUES (?,?,?,?,?,?,?)
-                         ON CONFLICT(account_id) DO UPDATE SET token=excluded.token,scopes=excluded.scopes,expires=excluded.expires,
-                         login_method=excluded.login_method,business_id=excluded.business_id,config_id=excluded.config_id""",
-                      (aid,token,dump(scopes),expiry,method,profile.get("business_id"),profile.get("config_id")))
-        emit(c,"integration",f"Authorised Instagram accounts connected · {len(records)}")
-    return redirect("/#/integrations")
+@app.get(API+"/integrations/instagram/browser/<token>")
+def browser_signin_status(token):
+    from .igbrowser import signin
+    status=signin.read_status(token)
+    if not status:
+        abort(404)
+    return {key:status.get(key) for key in ("state","handle","account_id","error","signed_in")}
 
 @app.post(API+"/integrations/instagram/test")
 def check_connection():
@@ -864,26 +850,29 @@ def check_connection():
     with db() as c:
         account=pick(c,"accounts",aid)
         conn=one(c,"SELECT * FROM connections WHERE account_id=?",(aid,))
-    if not conn or conn["expires"]<=stamp():
-        raise Rejected("Authorisation is unavailable or expired.")
+    if not conn or not conn["token"]:
+        raise Rejected("Connect the account first.")
     profile=meta.account_profile(account,conn)
     return {"ok":True,"username":profile.get("username")}
+
+from .studio import claude as studio_claude, routes as studio_routes, tokens  # noqa: E402
+studio_routes.register(app,API,body,short,campaign_input)
 
 @app.get("/")
 @app.get("/<path:path>")
 def frontend(path=""):
     if path and (DIST/path).is_file():
         return send_from_directory(DIST,path)
-    if path.startswith("api/") or path.startswith("meta-media/"):
+    if path.startswith("api/"):
         abort(404)
     if not (DIST/"index.html").exists():
         return "Build the web console with npm run build in web/.",503
     return send_from_directory(DIST,"index.html")
 
 def create_app():
-    if os.getenv("RELAY_REQUIRE_AUTH")=="1" or os.getenv("META_REDIRECT_URI") or os.getenv("META_APP_ID") or os.getenv("META_LIVE_ENABLED")=="1":
+    if os.getenv("RELAY_REQUIRE_AUTH")=="1" or os.getenv("META_TOKEN_KEY") or os.getenv("META_LIVE_ENABLED")=="1":
         if not os.getenv("RELAY_ACCESS_PASSWORD") or len(os.getenv("RELAY_SESSION_KEY",""))<32 or os.getenv("RELAY_SECURE_COOKIE")!="1":
-            raise RuntimeError("Meta setup requires RELAY_ACCESS_PASSWORD, a stable RELAY_SESSION_KEY (32+ characters), and RELAY_SECURE_COOKIE=1.")
+            raise RuntimeError("Instagram setup requires RELAY_ACCESS_PASSWORD, a stable RELAY_SESSION_KEY (32+ characters), and RELAY_SECURE_COOKIE=1.")
     seed()
     return app
 

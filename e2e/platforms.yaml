@@ -1,0 +1,44 @@
+# Browser matrix for the RELAY console E2E suite.
+# Each row becomes one test agent: its own RELAY server + its own browser session,
+# running every scenario. Agents run in parallel up to --workers.
+#
+# BrowserStack `browser`: chrome | edge | playwright-chromium | playwright-firefox | playwright-webkit
+# (playwright-webkit is BrowserStack's Safari engine). `mobile: true` emulates a phone
+# viewport with touch in that browser; it is not a real-device session.
+
+local:
+  - id: local-chromium
+    browser: chromium
+  - id: local-chromium-mobile
+    browser: chromium
+    mobile: true
+  - id: local-firefox
+    browser: firefox
+  - id: local-webkit
+    browser: webkit
+
+browserstack:
+  - id: win11-chrome
+    browser: chrome
+    browser_version: latest
+    os: Windows
+    os_version: "11"
+  - id: win11-edge
+    browser: edge
+    browser_version: latest
+    os: Windows
+    os_version: "11"
+  - id: macos-webkit
+    browser: playwright-webkit
+    os: OS X
+    os_version: Sonoma
+  - id: macos-firefox
+    browser: playwright-firefox
+    os: OS X
+    os_version: Sonoma
+  - id: win11-chrome-mobile
+    browser: chrome
+    browser_version: latest
+    os: Windows
+    os_version: "11"
+    mobile: true

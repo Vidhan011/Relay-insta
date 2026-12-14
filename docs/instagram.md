@@ -1,49 +1,105 @@
-# Instagram pilot setup
+# Instagram integration (instagrapi)
 
-## Unified Login
+RELAY posts, comments and polls through [instagrapi](https://github.com/subzeroid/instagrapi),
+an unofficial client for Instagram's private mobile API. There is no OAuth app, no Meta
+developer registration, no public HTTPS media origin and no signed-JPEG route. RELAY
+uploads media from its own filesystem, so nothing needs to be publicly reachable.
 
-Use `META_LOGIN_METHOD=unified` and set `META_CONFIG_ID` to your Instagram Login Compatible configuration. The redirect must match the saved HTTPS Redirect URL exactly. Enter the Meta app credentials from **App settings → Basic** in the local server `.env`. A pilot can restrict authorisation to an expected handle using `META_EXPECTED_IG_USERNAME`.
+> Instagram's private API is operated against the Instagram Terms of Service and can
+> rate-limit, challenge or block accounts. Keep the number of connected accounts and the
+> automation volume low, keep using one saved device per account (RELAY persists the
+> instagrapi session encrypted per connection), and expect to re-authenticate when
+> Instagram shows a challenge.
 
-Unified Login uses Facebook Login for Business and a Business Integration System User token. RELAY exchanges the code server-side, checks the token and permissions, and connects Instagram accounts returned by the assigned-accounts endpoint. The configuration must grant `instagram_basic` to connect and `instagram_content_publish` for the publishing capability. Optional insights use `instagram_manage_insights`. Keep `META_LIVE_ENABLED=0` for a connection-only test.
+## Setup
 
-Sign in to the RELAY workspace using its public HTTPS URL before starting **Integrations → Connect Instagram account** so the secure session follows the redirect. Use **Test connection** after selecting the account in Meta. [Meta Unified Login setup](https://developers.facebook.com/documentation/instagram-platform/instagram-api-with-unified-login/get-started) · [Permissions](https://developers.facebook.com/documentation/instagram-platform/instagram-api-with-unified-login/permissions).
+1. In the server `.env`, set `META_TOKEN_KEY` to a Fernet key
+   (`.venv/bin/python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"`).
+   It encrypts Instagram passwords and instagrapi session blobs at rest. RELAY refuses to
+   connect live accounts without it, and live publishing also requires
+   `META_LIVE_ENABLED=1` and the workspace password settings below.
+2. Restart RELAY. In **Integrations → Instagram**, enter the account's Instagram username
+   and password. If Instagram asks for a two-factor code, enter it in the verification
+   code field; the same field is where a later 2FA prompt is resolved.
+3. Keep **Test connection** green afterwards — it re-logs the session and reports whether
+   Instagram accepted it. A cached session is reused; if Instagram rotates it, the refreshed
+   settings are Fernet-encrypted and written back automatically.
 
-## Direct Instagram Login
+## Browser sign-in (recommended)
 
-RELAY uses the official Instagram API with Instagram Login for Business or Creator accounts. Read Meta's [Instagram Platform guide](https://developers.facebook.com/docs/instagram-platform/), [content publishing guide](https://developers.facebook.com/docs/instagram-platform/content-publishing/) and [access levels](https://developers.facebook.com/docs/development/release/tech-providers/) before enabling the pilot.
+Use this when the username and password login fails. That happens often, because Instagram distrusts new private-API devices.
 
-## Configure a test deployment
+1. Under **Integrations → Instagram**, click **Sign in with browser**. A Chromium window opens on the computer running RELAY.
+2. Sign in there yourself, including any two-factor code, "was this you?" check or other security step.
+3. RELAY waits until Instagram sets its session cookie. It then reads the account's profile to confirm which account it is, and lists the account as **Browser sign-in**.
 
-1. Create or select a Meta app with the Instagram product. Configure Business Login for Instagram and add a consenting professional account that has the required app role or tester access. Complete App Review and other Meta requirements before expanding access beyond the eligible test accounts.
-2. Place the API behind your HTTPS reverse proxy. Register its exact callback URI, such as `https://relay.example.com/api/v1/integrations/instagram/callback`. Use a stable `RELAY_SESSION_KEY` of at least 32 characters, a strong `RELAY_ACCESS_PASSWORD` and `RELAY_SECURE_COOKIE=1`. Configure your reverse proxy to exclude query strings from logs for OAuth and signed media routes.
-3. Copy `.env.example` to `.env`. Set `META_APP_ID`, `META_APP_SECRET`, `META_REDIRECT_URI`, and `META_GRAPH_VERSION` to the values and current version configured for your app. Generate a distinct media-signing and credential encryption key with:
-   ```sh
-   python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
-   ```
-   Store the generated value as `META_TOKEN_KEY`. Keep it with your deployment secrets.
-4. Set `META_PUBLIC_MEDIA_BASE` to the reachable HTTPS base that serves RELAY's dedicated `/meta-media/` route. The adapter creates short-lived signed URLs for approved JPEG files. Other files require workspace authentication. Serve the OAuth callback and public media route on HTTPS.
-5. Keep insights off unless you have the approved `instagram_business_manage_insights` scope. Set `META_REQUEST_INSIGHTS=1` to request it. The default permission set is `instagram_business_basic` and `instagram_business_content_publish`.
-6. Restart both services. Open **Integrations**, confirm configuration status, select **Connect Instagram account**, and complete Meta's authorisation page. Use **Test connection** to verify access. Tokens are encrypted in the database and excluded from API responses.
+RELAY never sees the password. The signed-in Chromium profile is kept in `data/browser_profiles/<instagram user id>/` (mode 0700). Anyone with access to that folder can act as the account. To disconnect, delete the folder.
 
-## Confirm a single live publication
+How actions run for browser accounts (`relay/igbrowser/`):
 
-1. On the integration screen, confirm the Meta configuration, token expiration and signed media hosting. Set `META_LIVE_ENABLED=1` in the server and worker environments for the live test and restart both.
-2. Select **Live environment** in the sidebar. Create a test campaign and select one authorised account. Upload a compatible JPEG, include the required sponsorship disclosure, record usage-rights confirmation and approve the creative.
-3. Where the creator-side paid partnership label is mandatory, complete that setup with the creator before confirming it in the campaign. RELAY inserts the supplied caption disclosure. The prototype records the operator's attestation for creator-side labelling.
-4. Generate and approve the campaign plan. Review the scheduled publication and type `PUBLISH LIVE` to start or schedule it.
-5. In the publication job, verify the returned external media identifier and attempt history. Confirm the post in the official Instagram account. Depending on permissions and data availability, published media insights may arrive later.
-6. For **Unknown outcome**, check Meta for the container or post before taking any new action. The worker quarantines ambiguous publish outcomes. Disable live publishing or activate the emergency stop after the test.
+- **Reads** (recent posts, comments, comment-by-link lookup) open the real profile or post page and pick up the JSON the page loads for itself, mostly GraphQL responses. The old `/api/v1` web endpoints now return 404, and GraphQL query ids change often, so RELAY calls neither directly. Only posts owned by the account are kept; the profile page also loads ads and suggested posts. A read takes about 8–13 seconds. Comments are the ones a post page loads at first (about 15) plus the replies RELAY can expand.
+- **Writes** (comment, reply, publish a photo) are done by Claude through computer use on that page. Claude needs `ANTHROPIC_API_KEY`. RELAY enforces these limits whatever Claude asks for:
+  - It can type only the approved comment, caption or alt text.
+  - It can press only a short list of keys, with no clipboard and no browser shortcuts.
+  - The file picker only ever receives the approved image.
+  - The page must stay on instagram.com.
+  - A login, challenge or suspension page stops the run immediately. Claude never signs in or answers security checks.
+  - Each run has a step limit and a time limit.
+- **Verification:** after Claude finishes, RELAY reads the post or the profile back to find the new comment or post. If RELAY can't find it, the item is marked uncertain and is never retried automatically.
+- **Window visibility:** windows are shown by default so you can watch. Set `RELAY_BROWSER_HEADLESS=1` to hide them, though Instagram may treat headless browsers with more suspicion.
+- **One account at a time:** each account's profile is locked while it is in use, so actions on one account run one after another.
 
-Automated tests use provider mocks. A credentialed OAuth exchange, real Instagram publish and live insights read remain unverified. This pilot supports a single JPEG feed image. Reel and carousel publication, automatic rolling token renewal, creator-label verification and provider-side revocation are outside the delivered pilot. Disconnecting in RELAY removes the local credential. Manage remote access from the connected Instagram or Meta account.
+If Instagram signs the account out or asks for a check, actions fail with a "sign in again" message. Click **Sign in with browser** again; it replaces the saved profile.
 
-## Stable JPEG hosting and failure diagnostics
+## Upgrading from the old Meta login
 
-`META_PUBLIC_MEDIA_BASE` serves signed JPEGs independently of `META_REDIRECT_URI`. The same media route can run behind a dedicated origin with `python -m relay.media_gateway` on loopback port 8769. Public access is limited to signed JPEG requests. Use a named tunnel or a stable host for this origin.
+Accounts connected with the removed Meta OAuth login hold an OAuth token, not a password.
+RELAY never sends that token to Instagram (a wrong-password login can lock the account).
+Integrations shows those accounts as needing a reconnect: enter the username and password
+once, plus the 2FA code if Instagram asks for one.
 
-For private S3 or R2 hosting, install the optional dependencies with `python -m pip install -r requirements-media.txt` in the worker environment. Set `META_MEDIA_S3_BUCKET` and provide an IAM role or standard AWS credential-chain variables with `PutObject` and `GetObject` access limited to the application's bucket prefix. Set `META_MEDIA_S3_REGION` to the AWS bucket region, or use `auto` with the HTTPS S3 endpoint in `META_MEDIA_S3_ENDPOINT` for R2. An object lifecycle rule can remove old `relay/instagram/` objects. The worker stores private JPEGs by digest and signs a fresh GET at execution. The S3 settings take precedence over the HTTPS gateway. [Cloudflare R2 presigned GET reference](https://developers.cloudflare.com/r2/api/s3/presigned-urls/)
+## What is supported
 
-The worker checks the public JPEG without cookies, compares its bytes to the approved asset, and refuses redirects before calling Meta. The job inspector includes sanitized Meta details, the media path with the signature omitted, and requests recorded by RELAY's own signed route. A live retry requires typing `PUBLISH LIVE` and is only offered for failed jobs with no recorded container or earlier publish request. Investigate ambiguous publish outcomes in Meta.
+- Posting a single approved JPEG feed image with caption, alt text and AI-generated labels.
+- Listing recent posts and their comment threads; drafting replies with Claude
+  (auto-reply per post with a daily cap; flagged comments always wait for a person).
+- Commenting on any public post by URL (`Engagement → Comment on a post by link`).
+  Comments are written by the connected account, not by the post's owner.
+- Only image/JPEG publishing is supported; carousels and stories are out of scope.
 
-### Development tunnel recovery
+## What is not supported
 
-With `cloudflared` installed, an operator can run `python -m relay.quick_media_tunnel --url-file /absolute/path/to/media-origin` and set `META_MEDIA_TUNNEL_URL_FILE` to that file in RELAY's environment. It starts a media-only gateway, checks public HTTPS before making a new origin available, and replaces a failed Quick Tunnel. The worker reads the current origin for each attempt. This supervisor does not queue or retry publications and does not change the OAuth callback. Keep the supervisor running during development. For a production media origin, use the private bucket settings above or a named Cloudflare Tunnel.
+- OAuth / official Graph API login (the previous integration was removed).
+- Public media hosting: the signed-JPEG route, the media tunnel and S3 media storage are
+  gone. Do not set the removed `META_*` variables.
+- Token renewal: instagrapi sessions are refreshed automatically on each action. The old
+  **Refresh token** button is gone; **Test connection** is the equivalent check.
+- Insights reads against the Graph API. Follower counts are read from the profile on
+  demand (`Sync profile`).
+
+## Accounts and safety
+
+- Passwords and session state are Fernet-encrypted (`META_TOKEN_KEY`) in the SQLite data
+  directory; they are never returned by the API or logged.
+- `META_LIVE_ENABLED=0` (the default) blocks all live sends. Emergency stop and the worker
+  pause block them as well. Quarantined "Unknown outcome" jobs are quarantined for a
+  reason: the outcome could not be verified over the API. Check the account in RELAY
+  before retrying.
+- Disconnect removes the local credential only; it does not revoke anything on Instagram's
+  side.
+- A parked challenge (SMS/email/selfie) must be completed in the Instagram app itself;
+  RELAY cannot resolve it.
+
+## Simulated accounts
+
+Simulation accounts behave as before — the same drafting, approval and send flows run with
+`META_LIVE_ENABLED` irrelevant, because nothing leaves the server.
+
+## Troubleshooting
+
+| Symptom | What to do |
+| --- | --- |
+| `challenge_required` / 2FA requested | Complete the challenge in the Instagram app, then **Integrations → Test connection**. |
+| `feedback_required` / rate limited | Stop automated actions for this account for a while; Instagram intermittently blocks automation bursts. |
+| Account "not connected" / session rejected | Disconnect and reconnect with the current password; consider whether the account is flagged for checkpoint. |
+| "Could not verify the published post" | The post may be visible anyway — open the account in RELAY before re-queueing the job. |

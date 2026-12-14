@@ -8,3 +8,5 @@ web/node_modules/
 __pycache__/
 *.pyc
 .DS_Store
+e2e/reports/
+!e2e/.env.browserstack.example

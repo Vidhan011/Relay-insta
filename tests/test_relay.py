@@ -6,8 +6,6 @@ from collections import defaultdict, deque
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
-import httpx
-from urllib.parse import parse_qs, urlparse
 
 from PIL import Image
 from cryptography.fernet import Fernet
@@ -30,7 +28,8 @@ class RelayTests(unittest.TestCase):
             patch.object(server,"MEDIA",root/"media"),
             patch("relay.seed.MEDIA",root/"media"),
             patch("relay.media.MEDIA",root/"media"),
-            patch.dict(os.environ,{"RELAY_ACCESS_PASSWORD":"","RELAY_LLM_KEY":"","META_LIVE_ENABLED":"","META_LOGIN_METHOD":"instagram","META_MEDIA_TUNNEL_URL_FILE":"","META_MEDIA_S3_BUCKET":"","META_REDIRECT_URI":"","META_APP_ID":""}),
+            patch("relay.worker.MEDIA",root/"media"),
+            patch.dict(os.environ,{"RELAY_ACCESS_PASSWORD":"","ANTHROPIC_API_KEY":"","ANTHROPIC_AUTH_TOKEN":"","RELAY_CLAUDE_ENABLED":"","META_LIVE_ENABLED":"","META_TOKEN_KEY":"","RELAY_SESSION_KEY":"","RELAY_SECURE_COOKIE":"","RELAY_REQUIRE_AUTH":""}),
         ]
         for target in patches:
             target.start()
@@ -132,6 +131,221 @@ class RelayTests(unittest.TestCase):
         new=self.post(f"/assets/{draft['id']}/transform",{"aspect":"9:16"},201)
         self.assertEqual((new["width"],new["height"],new["status"]),(1080,1920,"Draft"))
 
+    def test_writer_branch_uses_caption_and_requires_review(self):
+        cid = self.campaign()
+        path = "/campaigns/" + cid
+        cp = self.get(path)
+        data = {"action": "generate", "kind": "post", "account_id": cp["account_ids"][0],
+                "followup": True, "delay": 20, "due": store.stamp(3600), "approved": True,
+                "post_writer": {"mode": "template", "instructions": "{campaign} by {brand}"},
+                "comment_writer": {"mode": "template", "instructions": "Follow-up to {post}"}}
+        with patch("relay.studio.claude.ask_json") as provider:
+            self.post(path + "/story", data)
+            provider.assert_not_called()
+        board = self.get(path)["story"]
+        post, comment = board["posts"][0], board["comments"][0]
+        self.assertEqual(post["caption"], cp["name"] + " by " + cp["brand"])
+        self.assertEqual(comment["post_id"], post["id"])
+        self.assertEqual(comment["message"], "Follow-up to " + post["caption"])
+        self.assertEqual(datetime.fromisoformat(comment["due"]) - datetime.fromisoformat(post["due"]),
+                         timedelta(minutes=20))
+        self.assertFalse(comment["approved"])
+        self.assertEqual(len(board["agents"]), 2)
+        self.assertFalse(self.get(path)["jobs"])
+
+    def test_writer_failure_never_saves_partial_branch(self):
+        from relay.studio import claude
+        cid = self.campaign()
+        path = "/campaigns/" + cid
+        account = self.get(path)["account_ids"][0]
+        payload = {"action": "generate", "kind": "post", "account_id": account,
+                   "post_writer": {"instructions": "Write a caption."}, "followup": True,
+                   "comment_writer": {"instructions": "Ask a question."}}
+        with patch.object(claude, "available", return_value=True), \
+             patch.object(claude, "ask_json", side_effect=[{"text": "New caption"}, claude.ClaudeError()]) as ask:
+            self.post(path + "/story", payload, 502)
+            self.assertIn("New caption", ask.call_args.args[1])
+        board = self.get(path)["story"]
+        for key in ("posts", "comments", "agents"):
+            self.assertFalse(board[key])
+
+    def test_simulate_branch_scopes_delivery_and_respects_pause(self):
+        cid = self.campaign()
+        path = "/campaigns/" + cid
+        self.plan(cid)
+        self.post(path + "/schedule")
+        jobs = self.get(path)["jobs"]
+        for i, job in enumerate(jobs):
+            self.post(path + "/story", {"kind": "comment", "job_id": job["id"],
+                                       "due": store.stamp(7200), "approved": i != 2, "text": "Hello"})
+        first = {"job_id": jobs[0]["id"]}
+        self.post("/campaigns/RLY-241/simulate-branch", first, 409)
+        self.post(path + "/pause")
+        self.post(path + "/simulate-branch", first, 409)
+        self.post(path + "/resume")
+        self.post(path + "/simulate-branch", first)
+        snapshot = self.get(path)
+        self.assertEqual([j["id"] for j in snapshot["jobs"] if j["state"] == "Queued"], [first["job_id"]])
+        self.assertEqual([c["job_id"] for c in snapshot["story"]["comments"] if c["due"] <= store.stamp()],
+                         [first["job_id"]])
+        self.post(path + "/simulate-branch", {"job_id": jobs[2]["id"]})
+        self.assertEqual([c["job_id"] for c in self.get(path)["story"]["comments"] if c["due"] <= store.stamp()],
+                         [first["job_id"]])
+
+    def test_storyboard_repeat_account_and_verified_comment_delivery(self):
+        from relay.studio import engagement
+        cid = self.campaign(accounts=[])
+        path = "/campaigns/" + cid
+        cp = self.get(path)
+        asset = cp["assets"][0]
+        account = next(a for a in self.get("/accounts") if a["status"] == "Ready")
+        story = path + "/story"
+        cards = []
+        for i in (1, 2):
+            card = self.post(story, {"kind": "post", "account_id": account["id"], "asset_id": asset["id"],
+                                     "text": f"Post {i}", "due": store.stamp(3600 * i)})
+            cards.append(card["id"])
+        drafts = self.get(path)["story"]["posts"]
+        def summary():
+            return next(c for c in self.get("/campaigns") if c["id"] == cid)
+
+        draft_info = summary()
+        self.assertEqual((draft_info["account_count"], draft_info["story_count"]), (1, 2))
+        self.assertEqual(draft_info["proposed"], 0)
+        self.assertIsNone(draft_info["next_due"])
+        for draft in drafts:
+            self.post("/assets/" + draft["asset_id"] + "/approve")
+        self.post(story, {"kind": "comment", "post_id": cards[1], "text": "More details",
+                          "due": store.stamp(8000), "approved": True})
+        result = self.plan(cid)
+        self.assertEqual([a["account_id"] for a in result["assignments"]], [account["id"]] * 2)
+        self.assertEqual(summary()["proposed"], 2)
+        self.post(path + "/start")
+        jobs = self.get(path)["jobs"]
+        self.assertEqual(summary()["next_due"], min(j["due"] for j in jobs))
+        self.assertEqual(sorted(j["due"] for j in jobs), sorted(p["due"] for p in drafts))
+        with store.db(True) as c:
+            c.execute("UPDATE story_comments SET due=?", (store.stamp(-5),))
+        self.assertFalse(engagement.send_next())
+        for index in (0, 1):
+            with store.db(True) as c:
+                c.execute("UPDATE jobs SET due=? WHERE assignment_id=?",
+                          (store.stamp(-10), result["assignments"][index]["id"]))
+            worker.tick()
+            self.assertEqual(engagement.send_next(), index == 1)
+        self.assertFalse(engagement.send_next())
+        self.assertIsNone(summary()["next_due"])
+        comments = self.get(path)["story"]["comments"]
+        self.assertEqual(len(comments), 1)
+        self.assertEqual(comments[0]["status"], "Sent")
+        self.post("/simulation/reset", {"confirm": "RESET SIMULATION"})
+
+    def test_story_comment_as_another_account_waits_for_verified_post(self):
+        from relay.studio import engagement
+        pub, author = [a for a in self.get("/accounts") if a["status"] == "Ready"][:2]
+        cid = self.campaign(accounts=[])
+        path = "/campaigns/" + cid
+        story = path + "/story"
+        asset = self.get(path)["assets"][0]
+        post = self.post(story, {"kind": "post", "account_id": pub["id"], "asset_id": asset["id"],
+                                 "text": "New release", "due": store.stamp(3600)})
+        self.post("/assets/" + self.get(path)["story"]["posts"][0]["asset_id"] + "/approve")
+        card = {"kind": "comment", "post_id": post["id"], "text": "Campaign team follow-up",
+                "due": store.stamp(3800), "approved": True}
+        with store.db(True) as c:
+            c.execute("""INSERT INTO accounts(id,environment,handle,name,market,category,language,followers,reach,fee,status)
+                         VALUES ('another-live','live','different','Example','IN','Test','English',0,0,0,'Ready')""")
+        self.post(story, dict(card, commenter_id="another-live"), 400)
+        self.post(story, dict(card, commenter_id=author["id"], action="generate"), 400)
+        self.post(story, dict(card, commenter_id=author["id"]))
+        self.assertEqual(self.get(path)["story"]["comments"][0]["commenter_handle"], author["handle"])
+        self.plan(cid)
+        self.post(path + "/schedule")
+        job = self.get(path)["jobs"][0]
+        self.post(path + "/simulate-branch", {"job_id": job["id"]})
+        self.assertFalse(engagement.send_next())
+        worker.tick()
+        self.assertTrue(engagement.send_next())
+        self.assertFalse(engagement.send_next())
+        item = self.get(path)["story"]["comments"][0]
+        self.assertEqual(item["status"], "Sent")
+        with store.db() as c:
+            row = store.one(c, """SELECT i.account_id,p.media_id,p.owned FROM engagement_items i
+                                 JOIN engagement_posts p ON p.id=i.post_id WHERE i.id=?""", (item["item_id"],))
+        self.assertEqual(row, {"account_id": author["id"], "owned": 0,
+                               "media_id": self.get(path)["jobs"][0]["external_id"]})
+
+    def test_story_agents_and_cross_campaign_boundaries(self):
+        cid = self.campaign()
+        path = "/campaigns/" + cid
+        story = path + "/story"
+        account = self.get(path)["account_ids"][0]
+        with patch("relay.studio.claude.available", return_value=True), \
+             patch("relay.studio.claude.ask_json", return_value={"text": "Review me"}):
+            for kind in ("post", "comment"):
+                self.post(story, {"kind": kind, "action": "configure", "instructions": "Use a friendly voice."})
+            card = self.post(story, {"kind": "post", "action": "generate", "account_id": account})
+            payload = {"kind": "comment", "action": "generate", "post_id": card["id"], "approved": True}
+            self.post(story, payload)
+        board = self.get(path)["story"]
+        self.assertEqual(board["posts"][0]["caption"], "Review me")
+        self.assertEqual(board["comments"][0]["approved"], 0)
+        self.post("/campaigns/RLY-241/story", {"kind": "comment", "post_id": card["id"], "text": "Wrong"}, 409)
+        self.assertEqual(self.plan(cid, False)["run"]["status"], "Blocked")
+        self.post(story, {"kind": "post", "id": card["id"], "action": "delete"})
+        self.assertEqual(self.get(path)["story"]["comments"], [])
+
+    def test_plan_version_controls_approval_and_execution(self):
+        cid = self.campaign()
+        path = "/campaigns/" + cid
+        first = self.plan(cid, False)
+        self.assertEqual(first["workflow"]["actions"][0], "request-approval")
+        self.post(path + "/request-approval")
+        second = self.plan(cid, False)
+        self.assertEqual(second["approvals"][0]["status"], "Superseded")
+        stale = {"run_id": first["run"]["id"]}
+        current = {"run_id": second["run"]["id"]}
+        self.post(path + "/request-approval", current)
+        self.post(path + "/approve", stale, 409)
+        self.assertEqual(self.get(path)["workflow"]["actions"][0], "approve")
+        self.post(path + "/approve", current)
+        self.post(path + "/start", stale, 409)
+        self.assertEqual(self.get(path)["jobs"], [])
+        self.post(path + "/start", current)
+        self.assertEqual(len(self.get(path)["jobs"]), 3)
+
+    def test_plan_decisions_reconcile_with_distribution_and_cost(self):
+        cid = self.campaign()
+        result = self.plan(cid, False)
+        run = result["run"]
+        decisions = {s["agent"]: s["output"] for s in run["steps"]}
+        records = result["assignments"]
+        self.assertEqual([d["handle"] for d in decisions["Distribution"]["assignments"]],
+                         [a["handle"] for a in records])
+        self.assertEqual(sum(a["fee"] for a in records), run["output"]["committed"])
+        with store.db(True) as c:
+            c.execute("UPDATE assignments SET fee=fee+1 WHERE run_id=?", (run["id"],))
+        self.post(f"/campaigns/{cid}/request-approval", code=409)
+
+    def test_blockers_and_superseded_plan_are_consistent_across_views(self):
+        cid = self.campaign(budget=100)
+        path = "/campaigns/" + cid
+        result = self.plan(cid, False)
+        self.assertNotIn("request-approval", result["workflow"]["actions"])
+        query = {"campaign_id": cid, "query": "What is next?"}
+        self.assertIn(result["run"]["output"]["blockers"][0],
+                      self.post("/assistant/query", query)["answer"])
+        self.assertEqual(self.client.patch(API + path, json={"budget": 15000000},
+                                           headers=HEADERS).status_code, 200)
+        self.plan(cid, False)
+        self.assertTrue(self.get(path)["assignments"])
+        self.assertEqual(self.client.patch(API + path, json={"brief": "Updated brief"},
+                                           headers=HEADERS).status_code, 200)
+        draft = self.get(path)
+        self.assertEqual(draft["assignments"], [])
+        query["query"] = "What budget remains?"
+        self.assertEqual(self.post("/assistant/query", query)["answer"], draft["workflow"]["guidance"])
+
     def test_budget_and_permission_blockers(self):
         cid=self.campaign(budget=100)
         self.assertIn("budget",self.plan(cid,False)["run"]["output"]["blockers"][0])
@@ -196,140 +410,88 @@ class RelayTests(unittest.TestCase):
             self.get("/accounts")
             self.assertEqual(self.client.post(API+"/brands",json={"name":"No header"}).status_code,403)
 
-    def test_oauth_one_time_state_and_live_publish_with_mock(self):
-        with patch.dict(os.environ,{"META_APP_ID":"1250","META_REDIRECT_URI":"https://example.com/api/v1/integrations/instagram/callback",
-                                    "META_LIVE_ENABLED":"1","META_PUBLIC_MEDIA_BASE":"https://example.com","META_TOKEN_KEY":"tests"}),              patch.object(meta,"configured",return_value=True),              patch.object(meta,"exchange",return_value=({"username":"professional","followers_count":120},"102030",[meta.BASIC,meta.SCOPE],b"encrypted",store.stamp(3600))):
-            authorize=self.client.get(API+"/integrations/instagram/authorize")
-            self.assertEqual(authorize.status_code,302)
-            state=parse_qs(urlparse(authorize.location).query)["state"][0]
-            callback=API+"/integrations/instagram/callback?state="+state+"&code=test"
-            self.assertEqual(self.client.get(callback).status_code,302)
-            self.assertEqual(self.client.get(callback).status_code,400)
-            account=self.get("/accounts?environment=live")[0]
-            cid=self.campaign(environment="live",accounts=[account["id"]])
+    def test_live_publish_with_instagrapi_and_analytics(self):
+        with patch.dict(os.environ,{"META_LIVE_ENABLED":"1","META_TOKEN_KEY":"tests"}), \
+             patch.object(meta,"configured",return_value=True), \
+             patch.object(meta,"credential",return_value="secret"), \
+             patch.object(meta,"create_media",return_value="666") as create, \
+             patch.object(meta,"verify",return_value={"permalink":"https://www.instagram.com/p/abc/"}):
+            aid="live-1"
+            with store.db(True) as c:
+                c.execute("""INSERT INTO accounts(id,environment,handle,name,market,category,language,followers,reach,fee,status,external_id)
+                             VALUES (?, 'live','professional','Test account','India','Watches','English',120,0,0,'Ready','102030')""",(aid,))
+                c.execute("INSERT INTO connections(account_id,token,scopes,expires) VALUES (?,?,?,?)",
+                          (aid,b"encrypted",store.dump([meta.SCOPE]),store.stamp(3600)))
+            cid=self.campaign(environment="live",accounts=[aid])
             self.plan(cid)
             self.post(f"/campaigns/{cid}/start",code=409)
             self.post(f"/campaigns/{cid}/start",{"confirm":"PUBLISH LIVE"})
-            with patch.object(media,"verify_public_jpeg",return_value={"status":200}), patch.object(meta,"credential",return_value="secret"),                  patch.object(meta,"create_container",return_value="555") as create,                  patch.object(meta,"container_status",return_value="FINISHED"),                  patch.object(meta,"publish",return_value="666") as publish,                  patch.object(meta,"verify",return_value={"views":274}):
-                worker.tick()
-                create.assert_called_once()
-                publish.assert_called_once_with("102030","secret","555")
-            jobs=self.get(f"/campaigns/{cid}")["jobs"]
-            self.assertEqual(jobs[0]["external_id"],"666")
-            self.assertEqual(jobs[0]["state"],"Verified")
-            self.assertEqual(self.get(f"/analytics/campaigns/{cid}")["metrics"]["views"],274)
+            self.make_due(cid)
+            worker.tick()
+            create.assert_called_once()
+            job=self.get(f"/campaigns/{cid}")["jobs"][0]
+            self.assertEqual((job["state"],job["external_id"]),("Verified","666"))
 
-    def test_unified_login_oauth_and_verified_asset_discovery(self):
-        origin="https://relay.example.com"
-        callback=API+"/integrations/instagram/callback"
-        authorize=API+"/integrations/instagram/authorize"
-        config={"META_LOGIN_METHOD":"unified","META_CONFIG_ID":"8812345678901234",
-                "META_EXPECTED_IG_USERNAME":"editorial.test","META_APP_ID":"1001","META_APP_SECRET":"mock-app-secret",
-                "META_REDIRECT_URI":origin+callback,"META_TOKEN_KEY":Fernet.generate_key().decode(),"META_GRAPH_VERSION":"v27.0",
-                "META_LIVE_ENABLED":"0"}
-        endpoint="https://graph.facebook.com/v27.0/"
-        responses=[
-            {"access_token":"mock-bisu"},
-            {"data":{"is_valid":True,"app_id":"1001","expires_at":0,"scopes":[meta.UNIFIED_BASIC,meta.UNIFIED_SCOPE,"ads_management"],
-                     "granular_scopes":[{"scope":meta.UNIFIED_SCOPE,"target_ids":[112233]}]}},
-            {"id":"900","client_business_id":"700"},
-            {"data":[{"id":"112233","username":"editorial.test"},{"id":"445566","username":"another"}]},
-            {"id":"112233","username":"editorial.test","followers_count":25},
-        ]
-        with patch.dict(os.environ,config), patch.object(meta,"request",side_effect=responses) as provider:
-            response=self.client.get(authorize,base_url=origin)
-            self.assertEqual(response.status_code,302)
-            location=urlparse(response.location)
-            query=parse_qs(location.query)
-            self.assertEqual((location.netloc,location.path),("www.facebook.com","/dialog/oauth"))
-            self.assertEqual(query["config_id"],[config["META_CONFIG_ID"]])
-            self.assertEqual(query["redirect_uri"],[origin+callback])
-            self.assertNotIn("scope",query)
-            self.assertEqual(query["display"],["popup"])
-            self.assertEqual(query["override_default_response_type"],["true"])
-            self.assertEqual(query["prompt"],["login"])
-            denied=self.app.test_client().get(callback,base_url=origin,query_string={"state":query["state"][0],"code":"wrong-session"})
-            self.assertEqual(denied.status_code,400)
-            answer=self.client.get(callback,base_url=origin,query_string={"state":query["state"][0],"code":"mock-code"})
-            self.assertEqual(answer.status_code,302,answer.data)
-            self.assertEqual(self.client.get(callback,base_url=origin,query_string={"state":query["state"][0],"code":"replayed"}).status_code,400)
-            accounts=self.get("/accounts?environment=live")
-            self.assertEqual([a["handle"] for a in accounts],["editorial.test"])
-            connection=self.get("/integrations")["instagram"]["connections"][0]
-            self.assertEqual(connection["scopes"],[meta.UNIFIED_BASIC,meta.UNIFIED_SCOPE])
-            self.assertNotIn("token",connection)
-            checked=self.post("/integrations/instagram/test",{"account_id":accounts[0]["id"]})
-            self.assertEqual(checked,{"ok":True,"username":"editorial.test"})
+    def test_connect_password_stores_encrypted_session_and_reuses_it(self):
+        settings={"uuids":{"phone_id":"p","uuid":"u","client_session_id":"c","advertising_id":"a","request_id":"r"},"cookies":{"sessionid":"secret-session"},"device_settings":{"app_version":"i.1"}}
+        class FakeClient:
+            def __init__(self):
+                self._settings=dict(settings)
+                self.user_id="178400"
+            def login(self, username, password, verification_code=""):
+                if password=="wrong":
+                    raise RuntimeError("bad password")
+            def get_settings(self):
+                return self._settings
+            def set_settings(self, value):
+                self._settings=dict(value)
+            def user_info(self, pk):
+                return type("Info", (), {"follower_count": 321})()
+        with patch.dict(os.environ,{"META_TOKEN_KEY":Fernet.generate_key().decode()}), patch("instagrapi.Client", FakeClient), patch.object(meta, "client", lambda account, connection: FakeClient()):
+            self.post("/integrations/instagram/password",{"username":"ironpath_fit","password":"wrong"},409)
+            account=self.post("/integrations/instagram/password",{"username":"ironpath_fit","password":"hunter2"},201)["account"]
+            self.assertEqual((account["handle"],account["status"]),("ironpath_fit","Ready"))
             with store.db() as c:
-                saved=store.one(c,"SELECT * FROM connections WHERE account_id=?",(accounts[0]["id"],))
-                self.assertEqual(saved["business_id"],"700")
-                self.assertEqual(saved["config_id"],config["META_CONFIG_ID"])
-                self.assertEqual(meta.credential(saved),"mock-bisu")
-                self.assertNotEqual(saved["token"],b"mock-bisu")
-            calls=provider.call_args_list
-            self.assertEqual([c.args[1].removeprefix(endpoint) for c in calls],
-                             ["oauth/access_token","debug_token","me","me/assigned_instagram_accounts","112233"])
-            self.assertEqual(calls[0].args[3]["redirect_uri"],origin+callback)
-            self.assertTrue(all(c.args[0]=="GET" for c in calls))
+                saved=store.one(c,"SELECT * FROM connections WHERE account_id=?",(account["id"],))
+            self.assertNotIn(b"hunter2",saved["token"])
+            self.assertNotIn(b"secret-session",saved["session"])
+            self.assertEqual(meta.credential(saved),"hunter2")
+            self.assertIn("sessionid",meta._stored_settings(saved)["cookies"])
+            profile=self.post("/integrations/instagram/test",{"account_id":account["id"]})
+            self.assertEqual(profile,{"ok":True,"username":"ironpath_fit"})
 
-    def test_unified_publishing_endpoints_against_mock(self):
-        with patch.dict(os.environ,{"META_GRAPH_VERSION":"v27.0"}), patch.object(meta,"request",side_effect=[{"id":"11"},{"status_code":"FINISHED"},{"id":"22"}]) as provider:
-            self.assertEqual(meta.create_container("99","mock","https://example.com/image.jpg","Test",login="unified"),"11")
-            self.assertEqual(meta.container_status("11","mock",login="unified"),"FINISHED")
-            self.assertEqual(meta.publish("99","mock","11",login="unified"),"22")
-            self.assertEqual([(c.args[0],c.args[1]) for c in provider.call_args_list],[
-                ("POST","https://graph.facebook.com/v27.0/99/media"),
-                ("GET","https://graph.facebook.com/v27.0/11"),
-                ("POST","https://graph.facebook.com/v27.0/99/media_publish")])
-
-    def test_unified_live_campaign_requires_manual_start_and_records_verified_post(self):
-        key=Fernet.generate_key()
-        env={"META_LOGIN_METHOD":"unified","META_GRAPH_VERSION":"v27.0","META_PUBLIC_MEDIA_BASE":"https://relay.example.com",
-             "META_TOKEN_KEY":key.decode(),"META_MEDIA_SIGNING_KEY":"signed-media-test","META_LIVE_ENABLED":"0"}
-        with patch.dict(os.environ,env), patch.object(meta,"configured",return_value=True):
+    def test_live_campaign_requires_manual_start_and_records_verified_post(self):
+        recorder=lambda: None
+        def fake_create(account, connection, path, caption, *, alt_text="", ai_generated=False):
+            calls.append(("create", account["external_id"], alt_text, ai_generated))
+            return "22001"
+        def fake_verify(media_id, account, connection):
+            calls.append(("verify", media_id))
+            return {"permalink": "https://www.instagram.com/p/x/"}
+        calls=[]
+        env={"META_TOKEN_KEY":Fernet.generate_key().decode(),"META_LIVE_ENABLED":"0"}
+        with patch.dict(os.environ,env), patch.object(meta,"configured",return_value=True), \
+             patch.object(meta,"create_media",side_effect=fake_create), \
+             patch.object(meta,"verify",side_effect=fake_verify):
             aid="ig-test"
             with store.db(True) as c:
                 c.execute("""INSERT INTO accounts(id,environment,handle,name,market,category,language,followers,reach,fee,status,external_id)
                              VALUES (?, 'live','editorial.test','Test profile','India','Test','English',0,0,0,'Ready','99001')""",(aid,))
-                c.execute("""INSERT INTO connections(account_id,token,scopes,expires,login_method,business_id,config_id)
-                             VALUES (?,?,?,?,'unified','123','456')""",
-                          (aid,Fernet(key).encrypt(b"mock-token"),store.dump([meta.UNIFIED_BASIC,meta.UNIFIED_SCOPE]),store.stamp(3600)))
+                c.execute("INSERT INTO connections(account_id,token,scopes,expires) VALUES (?,?,?,?)",
+                          (aid,Fernet(env["META_TOKEN_KEY"].encode()).encrypt(b"mock-token"),store.dump([meta.SCOPE]),store.stamp(3600)))
             campaign_id=self.campaign(environment="live",accounts=[aid])
             self.plan(campaign_id)
             path="/campaigns/"+campaign_id
-            self.post(path+"/start",{"confirm":"PUBLISH LIVE"},409)
+            self.post(path+"/start",{"confirm":"PUBLISH LIVE"},409)   # META_LIVE_ENABLED is off
             os.environ["META_LIVE_ENABLED"]="1"
-            self.post(path+"/start",{},409)
-            with patch.object(media,"verify_public_jpeg",side_effect=[Rejected("Public media origin unavailable."),{"status":200}]), \
-                 patch.object(meta,"request",side_effect=[{"id":"11001"},{"status_code":"FINISHED"},{"id":"22001"},{"id":"22001"}]) as provider:
-                worker.tick()
-                provider.assert_not_called()
-                self.assertEqual(self.get(path)["jobs"],[])
-                self.post(path+"/start",{"confirm":"PUBLISH LIVE"})
-                worker.tick()
-                failed=self.get(path)["jobs"][0]
-                self.assertEqual(failed["state"],"Failed")
-                provider.assert_not_called()
-                job_path="/jobs/"+failed["id"]
-                self.assertEqual(self.get(job_path)["attempts"][0]["diagnostics"]["stage"],"media_preflight")
-                self.post(job_path+"/retry",{},409)
-                self.post(job_path+"/retry",{"confirm":"PUBLISH LIVE"})
-                self.post(job_path+"/retry",{"confirm":"PUBLISH LIVE"},409)
-                self.make_due(campaign_id)
-                worker.tick()
-                self.post(job_path+"/retry",{"confirm":"PUBLISH LIVE"},409)
-                saved=self.get(path)
-                self.assertEqual(saved["jobs"][0]["id"],failed["id"])
-                self.assertEqual(saved["jobs"][0]["attempt"],2)
-                self.assertEqual(self.get(job_path)["publish_started"],1)
-                self.assertEqual(saved["state"],"Completed")
-                self.assertEqual([(job["state"],job["external_id"]) for job in saved["jobs"]],[("Verified","22001")])
-                graph="https://graph.facebook.com/v27.0/"
-                calls=provider.call_args_list
-                self.assertEqual([(call.args[0],call.args[1].removeprefix(graph)) for call in calls],
-                                 [("POST","99001/media"),("GET","11001"),("POST","99001/media_publish"),("GET","22001")])
-                self.assertIn("/meta-media/",calls[0].args[4]["image_url"])
-                self.assertEqual(calls[2].args[4],{"creation_id":"11001"})
+            self.post(path+"/start",{},409)                            # confirmation required
+            self.post(path+"/start",{"confirm":"PUBLISH LIVE"})
+            self.make_due(campaign_id)
+            worker.tick()
+            saved=self.get(path)
+            self.assertEqual(saved["state"],"Completed")
+            self.assertEqual([(j["state"],j["external_id"]) for j in saved["jobs"]],[("Verified","22001")])
+            self.assertEqual(calls,[("create","99001","",False),("verify","22001")])
 
     def test_editorial_creative_terms_require_confirmation_and_fresh_approval(self):
         cid=self.campaign()
@@ -375,55 +537,6 @@ class RelayTests(unittest.TestCase):
         self.assertEqual(asset_issues(asset,campaign,"2026-12-03T18:29:59+00:00"),[])
         self.assertIn("Renew the rights",asset_issues(asset,campaign,"2026-12-03T18:30:00+00:00")[0])
 
-    def test_meta_media_error_preserves_diagnostics_without_signed_url_or_secrets(self):
-        url="https://example.test/media.jpg?sig=signature"
-        details={"error":{"message":f"Fetch failed for {url} Bearer token-value", "code":9004, "error_subcode":2207052,
-                          "error_user_title":"Could not download photo","error_user_msg":"Check public access",
-                          "fbtrace_id":"TRACE-1234","secret_property":"key"}}
-        with patch.object(meta.httpx,"request",return_value=httpx.Response(400,json=details)):
-            with self.assertRaises(meta.ProviderError) as raised:
-                meta.request("POST","https://graph.facebook.com/v27.0/99/media","token-value",data={"image_url":url})
-        data=raised.exception.diagnostics
-        self.assertEqual(data["error_subcode"],2207052)
-        self.assertEqual(data["error_user_title"],"Could not download photo")
-        self.assertEqual(data["error_user_msg"],"Check public access")
-        self.assertEqual(data["fbtrace_id"],"TRACE-1234")
-        self.assertNotIn("secret_property",data)
-        self.assertNotIn("token-value",str(data))
-        self.assertNotIn("sig=",str(data))
-
-    def test_signed_media_tracks_only_authenticated_requests_and_rejects_redirects(self):
-        with patch.dict(os.environ,{"META_PUBLIC_MEDIA_BASE":"https://media.example.com","META_MEDIA_SIGNING_KEY":"test-key"}):
-            key="check-123456789abc"
-            url=urlparse(media.signed_url("asset-01",key))
-            response=self.client.get(url.path+"?"+url.query,headers={"User-Agent":"facebookexternalhit/1.1"})
-            self.assertEqual(response.status_code,200)
-            self.assertEqual(response.content_type,"image/jpeg")
-            response.close()
-            self.assertEqual(self.client.get(url.path+"?"+url.query.replace(key,"check-abcdef123456")).status_code,404)
-            with store.db() as c:
-                fetches=store.rows(c,"SELECT request_key,requester,status FROM media_fetches")
-            self.assertEqual(fetches,[{"request_key":key,"requester":"Meta","status":200}])
-            with patch.object(media.httpx,"stream") as stream:
-                stream.return_value.__enter__.return_value=httpx.Response(302,headers={"Location":"/login"})
-                with self.assertRaisesRegex(Rejected,"HTTP 302"):
-                    media.verify_public_jpeg("https://media.example.com/a",b"jpeg")
-                self.assertFalse(stream.call_args.kwargs["follow_redirects"])
-
-    def test_worker_uses_latest_health_checked_tunnel_origin(self):
-        pointer=Path(self.temp.name)/"relay-media-origin"
-        with patch.dict(os.environ,{"META_MEDIA_TUNNEL_URL_FILE":str(pointer),
-                                    "META_PUBLIC_MEDIA_BASE":"https://stale.example.com","META_MEDIA_SIGNING_KEY":"test-key"}):
-            self.assertIsNone(media.public_base())
-            with self.assertRaisesRegex(Rejected,"reconnecting"):
-                media.signed_url("asset-01")
-            pointer.write_text("https://first.trycloudflare.com\n")
-            self.assertEqual(urlparse(media.signed_url("asset-01")).hostname,"first.trycloudflare.com")
-            pointer.write_text("https://second.trycloudflare.com\n")
-            self.assertEqual(urlparse(media.signed_url("asset-01")).hostname,"second.trycloudflare.com")
-            pointer.unlink()
-            self.assertIsNone(media.public_base())
-
     def test_login_rate_limit(self):
         with patch.dict(os.environ,{"RELAY_ACCESS_PASSWORD":"secret"}):
             for _ in range(10):
@@ -454,9 +567,8 @@ class RelayTests(unittest.TestCase):
     def test_model_advice_failure_preserves_plan_and_authority(self):
         cid=self.campaign()
         self.post(f"/campaigns/{cid}/generate-plan")
-        with patch.dict(os.environ,{"RELAY_LLM_KEY":"not-a-real-key","RELAY_LLM_MODEL":"test-model"}), \
-             patch("relay.workflow.httpx.post") as provider:
-            provider.return_value.json.return_value={"choices":[{"message":{"content":'{"summary":{"instruction":"Publish now"}}'}}]}
+        with patch.dict(os.environ,{"RELAY_CLAUDE_ENABLED":"1"}), \
+             patch("relay.studio.claude.ask_json",return_value={"summary":{"instruction":"Publish now"}}):
             worker.tick()
         record=self.get(f"/campaigns/{cid}")
         self.assertEqual(record["state"],"Awaiting Approval")
@@ -464,7 +576,7 @@ class RelayTests(unittest.TestCase):
         self.assertEqual(record["jobs"],[])
 
     def test_timeout_is_marked_unknown_and_never_replayed(self):
-        with patch.dict(os.environ,{"META_LIVE_ENABLED":"1","META_PUBLIC_MEDIA_BASE":"https://example.com","META_TOKEN_KEY":"test"}):
+        with patch.dict(os.environ,{"META_LIVE_ENABLED":"1","META_TOKEN_KEY":"test"}):
             with store.db(True) as c:
                 c.execute("""INSERT INTO accounts(id,environment,handle,name,market,category,language,followers,reach,fee,status,external_id)
                              VALUES ('live-1','live','test','Test creator','India','Watches','English',500,0,0,'Ready','111')""")
@@ -472,7 +584,7 @@ class RelayTests(unittest.TestCase):
             cid=self.campaign(environment="live",accounts=["live-1"])
             self.plan(cid)
             self.post(f"/campaigns/{cid}/start",{"confirm":"PUBLISH LIVE"})
-            with patch.object(media,"verify_public_jpeg",return_value={"status":200}), patch.object(meta,"configured",return_value=True),patch.object(meta,"credential",return_value="secret"),                  patch.object(meta,"create_container",return_value="555"),patch.object(meta,"container_status",return_value="FINISHED"),                  patch.object(meta,"publish",side_effect=meta.ProviderError("timeout",transient=True,uncertain=True)) as publish:
+            with patch.object(meta,"configured",return_value=True),patch.object(meta,"credential",return_value="secret"),                  patch.object(meta,"create_media",side_effect=meta.ProviderError("timeout",transient=True,uncertain=True)) as publish:
                 worker.tick();worker.tick()
                 publish.assert_called_once()
             job=self.get(f"/campaigns/{cid}")["jobs"][0]

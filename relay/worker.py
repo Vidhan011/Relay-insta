@@ -1,12 +1,14 @@
 import argparse
 import logging
 import os
+import threading
 import time
 
-from . import media, meta
-from .db import db, dump, emit, load, migrate, one, rows, set_setting, setting, stamp
+from . import meta
+from .db import MEDIA, db, dump, emit, load, migrate, one, rows, set_setting, setting, stamp
 from .seed import seed
-from .workflow import Rejected, asset_issue, campaign, check_permission, generate, model_advice, publication_caption, settle, simulate, state
+from .studio import claude, content, engagement, tokens
+from .workflow import Rejected, asset_issue, campaign, check_permission, generate, publication_caption, settle, simulate, state
 
 LOG = logging.getLogger("relay.worker")
 
@@ -53,13 +55,14 @@ def tick():
                     live=(job,account,asset,one(c,"SELECT * FROM connections WHERE account_id=?",(account["id"],)))
     if live:
         perform_live(*live)
-    if advisory and os.getenv("RELAY_LLM_KEY"):
+    if advisory and claude.available():
         rid,cp,plan=advisory
-        output=model_advice(cp,plan,os.getenv("RELAY_LLM_KEY"),os.getenv("RELAY_LLM_URL","https://api.openai.com/v1"),os.getenv("RELAY_LLM_MODEL"))
+        output=claude.plan_advice(cp,plan)
         if output:
             with db(True) as c:
                 plan["model_advice"]=output
-                c.execute("UPDATE runs SET output=? WHERE id=?",(dump(plan),rid))
+                c.execute("UPDATE runs SET output=? WHERE id=? AND status IN ('Completed','Blocked')",(dump(plan),rid))
+
 
 def perform_live(job,account,asset,connection):
     external=job["external_id"]
@@ -69,52 +72,31 @@ def perform_live(job,account,asset,connection):
     try:
         if not meta.configured() or os.getenv("META_LIVE_ENABLED")!="1":
             raise meta.ProviderError("Live publishing is disabled.")
-        token=meta.credential(connection)
-        route={"login":"unified"} if connection["login_method"]=="unified" else {}
-        container=job["container_id"]
         if publish_started and not external:
-            raise meta.ProviderError("A publish request was already started. Verify the outcome in Meta before any recovery.",uncertain=True)
-        if not container and not external:
-            stage="media_preflight"
-            url,expected,details=media.execution_media(asset,f"{job['id']}.{job['attempt']}")
-            diagnostics["media"]=details
-            with db(True) as c:
-                c.execute("UPDATE attempts SET diagnostics=? WHERE job_id=? AND number=?",
-                          (dump({"stage":stage,**diagnostics}),job["id"],job["attempt"]))
-            details.update(media.verify_public_jpeg(url,expected))
-            stage="create_container"
-            container=meta.create_container(account["external_id"],token,url,publication_caption(asset),**route)
-            with db(True) as c:
-                c.execute("UPDATE jobs SET container_id=? WHERE id=?",(container,job["id"]))
-        if not external:
-            stage="container_status"
-            status=meta.container_status(container,token,**route)
-            if status in ("IN_PROGRESS",None):
-                raise meta.ProviderError("Meta still processing the container.",transient=True)
-            if status=="PUBLISHED":
-                raise meta.ProviderError("Container already published. Verify in Meta before recovery.",uncertain=True)
-            if status!="FINISHED":
-                raise meta.ProviderError(f"Meta rejected the unpublished container ({status}). Review the media before retrying.")
-            with db(True) as c:
-                cp=campaign(c,job["campaign_id"])
-                if setting(c,"emergency")=="1" or cp["state"] in ("Paused","Cancelled") or setting(c,"worker_paused")=="1":
-                    raise meta.ProviderError("Publishing suspended before sending the post.",transient=cp["state"]!="Cancelled")
-                account=one(c,"SELECT * FROM accounts WHERE id=?",(account["id"],))
-                asset=one(c,"SELECT * FROM assets WHERE id=?",(asset["id"],))
-                issue=check_permission(c,account) or asset_issue(asset,cp,stamp())
-                if issue:
-                    raise meta.ProviderError(issue)
-                claimed=c.execute("UPDATE jobs SET publish_started=1 WHERE id=? AND state='Processing' AND attempt=? AND publish_started=0",
-                                  (job["id"],job["attempt"])).rowcount
-                if claimed!=1:
-                    raise meta.ProviderError("Publication claim changed. Reconcile the job before recovery.",uncertain=True)
-            publish_started=True
-            stage="media_publish"
-            external=meta.publish(account["external_id"],token,container,**route)
-            with db(True) as c:
-                c.execute("UPDATE jobs SET external_id=? WHERE id=?",(external,job["id"]))
+            raise meta.ProviderError("An Instagram publish was already started. Check the account's profile before any recovery.",uncertain=True)
+        asset_file=MEDIA/asset["file"]
+        if not asset_file.is_file():
+            raise meta.ProviderError("The stored image file is missing from this server.")
+        with db(True) as c:
+            cp=campaign(c,job["campaign_id"])
+            if setting(c,"emergency")=="1" or cp["state"] in ("Paused","Cancelled") or setting(c,"worker_paused")=="1":
+                raise meta.ProviderError("Publishing suspended before posting to Instagram.",transient=cp["state"]!="Cancelled")
+            issue=check_permission(c,account) or asset_issue(asset,cp,stamp())
+            if issue:
+                raise meta.ProviderError(issue)
+            claimed=c.execute("UPDATE jobs SET publish_started=1 WHERE id=? AND state='Processing' AND attempt=? AND publish_started=0",
+                              (job["id"],job["attempt"])).rowcount
+            if claimed!=1:
+                raise meta.ProviderError("Publication claim changed. Reconcile the job before recovery.",uncertain=True)
+        publish_started=True
+        stage="photo_upload"
+        diagnostics["media"]={"file":asset["file"],"bytes":asset_file.stat().st_size}
+        external=meta.create_media(account,connection,str(asset_file),publication_caption(asset),
+                                   alt_text=asset.get("alt_text") or "",ai_generated=bool(asset.get("ai_generated")))
+        with db(True) as c:
+            c.execute("UPDATE jobs SET external_id=? WHERE id=?",(external,job["id"]))
         stage="verify_post"
-        result=("Verified",external,None,meta.verify(external,token,connection))
+        result=("Verified",external,None,meta.verify(external,account,connection))
     except meta.ProviderError as error:
         diagnostics["provider"]=error.diagnostics
         if error.uncertain or (publish_started and not external):
@@ -131,6 +113,21 @@ def perform_live(job,account,asset,connection):
     with db(True) as c:
         settle(c,job,*result,{"stage":stage,**diagnostics})
 
+def studio_loop(stop):
+    """Claude drafting and token renewal run beside publishing, so a slow model call never delays a due post."""
+    next_refresh=0
+    while not stop.is_set():
+        try:
+            busy=content.run_next_task() is not None
+            busy=engagement.tick() or busy
+            if time.monotonic()>=next_refresh:
+                tokens.refresh_due()
+                next_refresh=time.monotonic()+600
+        except Exception:
+            LOG.exception("Studio loop failed")
+            busy=False
+        stop.wait(0.2 if busy else 2)
+
 def main():
     parser=argparse.ArgumentParser()
     parser.add_argument("--once",action="store_true")
@@ -139,6 +136,9 @@ def main():
     seed()
     logging.basicConfig(level=logging.INFO)
     logging.getLogger("httpx").setLevel(logging.WARNING)
+    stop=threading.Event()
+    if not args.once:
+        threading.Thread(target=studio_loop,args=(stop,),name="relay-studio",daemon=True).start()
     try:
         while True:
             try:
@@ -150,6 +150,8 @@ def main():
             time.sleep(0.85)
     except KeyboardInterrupt:
         return
+    finally:
+        stop.set()
 
 if __name__=="__main__":
     from dotenv import load_dotenv

@@ -1,4 +1,4 @@
-import React,{useState} from 'react';
+import React,{useEffect,useState} from 'react';
 import { Activity, ArrowRight, ArrowUpRight, AudioLines, Boxes, CircleStop, Download, FlaskConical, GitFork, Globe, Instagram, Pause, Play, Plus, Radio, ShieldCheck, TriangleAlert, Zap } from 'lucide-react';
 import { API, api, Badge, BrandIcon, Button, compact, DataTable, date, Definition, Drawer, Empty, Field, go, LinkButton, Load, Modal, money, number, PageHead, Pager, Panel, relative, SearchBox, Tabs, url, useData } from './common.jsx';
 import { AgentSteps, BrandForm, JobRows, PlanSummary } from './campaigns.jsx';
@@ -46,7 +46,7 @@ export function JobInspector({id,close,refresh,invalidate,toast}){
     catch(err){toast(err.message,true);}finally{setBusy(false);}
   }
   return <Drawer title="Publication job" subtitle={id} onClose={close}>{!data?<Load error={error}/>:<>
-    <Badge>{data.state}</Badge><Definition entries={[[ 'Campaign',<a href={'#/campaigns/'+data.campaign_id+'/Execution'} onClick={close}>{data.campaign_id}</a>],['Scheduled (IST)',date(data.due,{month:'short',day:'numeric',hour:'2-digit',minute:'2-digit'})],['External media',data.external_id],['Container',data.container_id],['Attempts',data.attempt],['Provider message',data.error]]}/>
+    <Badge>{data.state}</Badge><Definition entries={[[ 'Campaign',<a href={'#/campaigns/'+data.campaign_id+'/Execution'} onClick={close}>{data.campaign_id}</a>],['Scheduled (IST)',date(data.due,{month:'short',day:'numeric',hour:'2-digit',minute:'2-digit'})],['Attempts',data.attempt],['External ID',data.external_id]]}/>
     <div className="inline">{data.can_retry&&<Button icon={Play} disabled={busy} onClick={()=>{if(data.environment==='live'){setConfirmation('');setRetry(true);}else action('retry');}}>Retry job</Button>}{['Scheduled','Queued','Retry scheduled'].includes(data.state)&&<Button tone="danger" icon={CircleStop} disabled={busy} onClick={()=>action('cancel')}>Cancel job</Button>}</div>
     {retry&&<Modal title="Retry live publication" description="This will queue the approved post for Instagram." onClose={()=>setRetry(false)}>
       <form className="dialog-body form-grid" onSubmit={event=>{event.preventDefault();action('retry',{confirm:confirmation});}}>
@@ -55,16 +55,13 @@ export function JobInspector({id,close,refresh,invalidate,toast}){
       </form>
     </Modal>}
     <h3>Attempt history</h3>{data.attempts.length?data.attempts.map(a=>{
-      const d=a.diagnostics,provider=d?.provider,media=d?.media;
+      const d=a.diagnostics;
       return <Panel key={a.number} className="attempt"><div className="inline spread"><b>Attempt {a.number}</b><Badge>{a.result||'Processing'}</Badge></div>
         <p className="mono muted">{date(a.started,{month:'short',day:'numeric',hour:'2-digit',minute:'2-digit',second:'2-digit'})}</p>{a.error&&<p>{a.error}</p>}
         {d&&<Definition entries={[
-          ['Stage',d.stage?.replaceAll('_',' ')],['Meta code',provider?.code],['Meta subcode',provider?.error_subcode],
-          ['Meta trace ID',provider?.fbtrace_id],['Meta title',provider?.error_user_title],['Meta message',provider?.error_user_msg||provider?.message],
-          ['Next step',provider?.remediation],['Media location',media?.url],['Public media status',media?.status],
-          ['Media response',media?.content_type&&[media.content_type,media.content_length&&media.content_length+' bytes'].filter(Boolean).join(' · ')]
+          ['Stage',d.stage?.replaceAll('_',' ')],['Instagram response',d.provider?.message||d.provider?.code],
+          ['File bytes',d.media?.bytes]
         ].filter(([,value])=>value!=null)}/>}
-        {a.media_fetches?.length>0&&<p className="muted">{a.media_fetches.map(f=>f.requester+' '+f.method+' '+f.status).join(' · ')}</p>}
       </Panel>;
     }):<p className="muted">Job has not been attempted.</p>}
   </>}</Drawer>;
@@ -127,17 +124,54 @@ export function Memory({env,refresh}){
       <Panel title="Campaign plan history">{runs.length?<div className="run-history">{runs.map(r=><button className="item-button" key={r.id} onClick={()=>go('/campaigns/'+r.campaign_id+'/Strategy')}><span><strong>{r.campaign}</strong><small>Version {r.version} · {date(r.created)}</small></span><Badge>{r.status}</Badge></button>)}</div>:<Empty icon={Boxes} title="No historical plans"/>}</Panel></div>
   </>;
 }
-export function Integrations({refresh,toast}){
+function ConnectBrowser({toast,onDone}){
+  const [token,setToken]=useState(null),[state,setState]=useState(null);
+  useEffect(()=>{
+    if(!token)return;
+    let alive=true;
+    const tick=async()=>{
+      try{const r=await api('/integrations/instagram/browser/'+token);if(!alive)return;setState(r);
+        if(r.state==='connected'){toast('@'+r.handle+' connected through the browser.');setToken(null);onDone&&onDone();}
+        else if(r.state==='failed'||r.state==='cancelled'){toast(r.error||'Browser sign-in stopped.',true);setToken(null);}
+      }catch(err){if(alive){toast(err.message,true);setToken(null);}}
+    };
+    const id=setInterval(tick,2000);tick();
+    return()=>{alive=false;clearInterval(id);};
+  },[token]);
+  async function start(){
+    try{const r=await api('/integrations/instagram/browser','POST',{});setState({state:'waiting'});setToken(r.token);}catch(err){toast(err.message,true);}
+  }
+  return <div className="stack">
+    <p className="muted">Recommended. RELAY opens a Chromium window on the computer running RELAY. Sign in there yourself, including any two-factor code or security check. RELAY keeps that browser profile for the account and never sees your password.</p>
+    {token?<div className="notice">{state?.signed_in?'Signed in. Confirming which account it is… The window closes by itself when RELAY is done.':'Waiting for you to finish signing in to Instagram in the Chromium window. Leave it open afterwards; RELAY closes it when the account is saved.'}</div>
+      :<Button onClick={start}>Sign in with browser</Button>}
+  </div>;
+}
+function ConnectPassword({toast,onDone}){
+  const [username,setUsername]=useState(''),[password,setPassword]=useState(''),[twoFA,setTwoFA]=useState(''),[busy,setBusy]=useState(false);
+  return <form className="form-grid" onSubmit={async e=>{e.preventDefault();setBusy(true);try{const r=await api('/integrations/instagram/password','POST',{username,password,verification_code:twoFA});setUsername('');setPassword('');setTwoFA('');toast('@'+r.account.handle+' connected.');onDone&&onDone();}catch(err){toast(err.message,true);}finally{setBusy(false);}}}>
+    <Field label="Instagram username" help="The account you want RELAY to post and comment from."><input autoComplete="off" autoCapitalize="none" spellCheck={false} value={username} onChange={e=>setUsername(e.target.value)} placeholder="account"/></Field>
+    <Field label="Instagram password" help="Encrypted at rest; never returned by the API. Leave the field filled if you already logged in on this device."><input type="password" autoComplete="off" spellCheck={false} value={password} onChange={e=>setPassword(e.target.value)} placeholder="••••••••••"/></Field>
+    <Field label="Two-factor code (if asked)" help="Leave blank unless Instagram asks for a 6-digit authenticator or SMS code."><input inputMode="numeric" autoComplete="one-time-code" spellCheck={false} value={twoFA} onChange={e=>setTwoFA(e.target.value.replace(/\D/g,'').slice(0,8))} placeholder="123456"/></Field>
+    <Button type="submit" disabled={busy||!username.trim()||!password}>Connect account</Button>
+  </form>;
+}
+
+export function Integrations({refresh,invalidate,toast}){
   const {data,error}=useData('/integrations',refresh,5000);
   const ig=data?.instagram;
   return <><PageHead title="Integrations" description="Manage authorised platform connections and planning providers."/>
     {!ig?<Load error={error}/>:<div className="split">
-      <Panel title="Instagram" subtitle={ig.login_method==='unified'?'Instagram API with Unified Login':'Official Instagram Login'} action={<span className="event-icon"><Instagram size={18}/></span>}><div className="panel-body stack">
-        <Definition entries={[[ 'Meta application',ig.configured?'Configured':'Configuration required'],['HTTPS media hosting',ig.media_configured?'Configured':'Configuration required'],['Live publishing',ig.live_enabled?'Enabled':'Disabled'],['Authorised accounts',ig.connections.length],['OAuth callback URL',ig.redirect_uri],['Graph API version',ig.graph_version],...(ig.config_id?[['Login configuration',ig.config_id]]:[]),['Pilot format','JPEG feed image']]}/>
-        {ig.configured?<LinkButton icon={Instagram} href={API+'/integrations/instagram/authorize'}>Connect Instagram account</LinkButton>:<div className="notice">Enter the Meta App ID and App Secret in the server’s local .env file, then restart RELAY.</div>}
-        {ig.connections.map(c=><div className="item-button connection" key={c.id}><span><strong>@{c.handle}</strong><small>Expires {date(c.expires)}</small><small>{c.scopes.join(', ')}</small></span><Button onClick={async()=>{try{await api('/integrations/instagram/test','POST',{account_id:c.id});toast('Connection verified.');}catch(err){toast(err.message,true);}}}>Test connection</Button></div>)}</div>
+      <Panel title="Instagram" subtitle="Signed-in browser, or the private API via instagrapi" action={<span className="event-icon"><Instagram size={18}/></span>}><div className="panel-body stack">
+        <Definition entries={[['Encryption key',ig.configured?'Configured':'Configuration required'],['Live publishing',ig.live_enabled?'Enabled':'Disabled'],['Connected accounts',ig.connections.length],['Pilot format','JPEG feed image']]}/>
+        {ig.configured?<><ConnectBrowser toast={toast} onDone={()=>invalidate()}/><details className="knowledge-item"><summary>Use username and password instead (instagrapi)</summary><ConnectPassword toast={toast} onDone={()=>invalidate()}/></details></>:<div className="notice">Set META_TOKEN_KEY (a Fernet key) in the server’s local .env file, then restart RELAY.</div>}
+        {ig.connections.length>0&&<p className="muted">Browser accounts act through their saved Chromium profile: Claude carries out each approved comment, reply or post on screen, and RELAY checks the result on Instagram. Password accounts use instagrapi. Automating Instagram is against its Terms of Service; keep volume low.</p>}
+        {ig.connections.map(c=><div className="item-button connection" key={c.id}><span><strong>@{c.handle}</strong>
+          <small>{(c.login_method==='browser'?'Browser sign-in':c.login_method==='instagram'?'Password (instagrapi)':'Old Meta login')+(c.voice_profile?' · voice profile @'+c.voice_profile:'')}</small>
+          {c.refresh_error&&<small className="error-text">{c.refresh_error}</small>}</span>
+          <span className="inline"><Button onClick={async()=>{try{const r=await api('/integrations/instagram/test','POST',{account_id:c.id});toast('Connection verified for @'+r.username+'.');}catch(err){toast(err.message,true);}}}>Test connection</Button></span></div>)}</div>
       </Panel>
-      <Panel title="Planning provider" subtitle="Structured campaign recommendations" action={<span className="event-icon"><Zap size={18}/></span>}><div className="panel-body stack"><Definition entries={[[ 'Planner','Deterministic'],['Model advice',data.model||'Disabled'],['Approval authority','Workspace operator']]}/><p className="muted">The deterministic planner can run with no model key. Optional model advice appears alongside the stored specialist decisions.</p></div></Panel>
+      <Panel title="Claude" subtitle="Content Studio drafts and plan advice" action={<span className="event-icon"><Zap size={18}/></span>}><div className="panel-body stack"><Definition entries={[[ 'Planner','Deterministic'],['Model',data.model||'Not configured (set ANTHROPIC_API_KEY)'],['Instagram actions','Browser accounts: computer use, verified after'],['Approval authority','Workspace operator']]}/><p className="muted">Claude drafts narrative arcs and posts in Content Studio, adds advice to saved plans, and carries out approved comments, replies and posts for browser-connected accounts. The deterministic planner runs without it, and every draft needs a person's approval before it can publish.</p></div></Panel>
     </div>}
   </>;
 }
