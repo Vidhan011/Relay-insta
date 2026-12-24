@@ -1,8 +1,18 @@
 """Persistent browser sessions shared by Relay's interactive and worker paths."""
 import os
 from contextlib import ExitStack, contextmanager
+from urllib.parse import quote
 
 from .meta import ProviderError
+
+
+def show_desktop_page(page, html):
+    """Render a Relay-owned static page, including after a failed navigation."""
+    # CloakBrowser can paint set_content() without emitting Playwright's load
+    # event. Commit a fresh document and wait for the actual keyboard control.
+    page.goto("data:text/html;charset=utf-8," + quote(html, safe=""),
+              wait_until="commit", timeout=5000)
+    page.locator("input").wait_for(state="visible", timeout=5000)
 
 
 @contextmanager

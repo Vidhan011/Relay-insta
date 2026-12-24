@@ -7,7 +7,7 @@ import time
 from urllib.parse import urlsplit
 
 from playwright.sync_api import Error
-from .browser_runtime import persistent_context
+from .browser_runtime import persistent_context, show_desktop_page
 from .public_web import gateway, public_url
 
 START="""<!doctype html><title>Relay browser</title>
@@ -32,7 +32,8 @@ def run(home):
 def investigate(ctx,server):
     page=ctx.pages[0] if ctx.pages else ctx.new_page()
     ctx.on('page',lambda popup:popup.close())
-    page.set_content(START)
+    show_desktop_page(page, START)
+    start_url = page.url
     state={}
     blocked=set()
     dirty=False
@@ -131,6 +132,12 @@ def investigate(ctx,server):
                 elif cmd['action'] in ('back','forward','reload'):
                     fn={'back':page.go_back,'forward':page.go_forward,'reload':page.reload}[cmd['action']]
                     fn(wait_until='commit')
+                    # The local welcome page never triggers the HTTPS route.
+                    if page.url == start_url:
+                        current = None
+                        state.clear()
+                        blocked.clear()
+                        update(url='')
             except Error:
                 if not state.get('status') and not state.get('error'):
                     update(error='Navigation did not complete')

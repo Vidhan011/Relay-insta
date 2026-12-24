@@ -22,6 +22,7 @@ IDLE_SECONDS = 300
 
 
 def browser(home, check, preview):
+    from .browser_runtime import show_desktop_page
     from .igbrowser.profile import LOGIN_URL, launch
     from .igbrowser import signin
     signin.log = lambda *_: None
@@ -42,11 +43,11 @@ def browser(home, check, preview):
             ctx.route_web_socket('**/*',lambda route: route.close())
         page = ctx.pages[0] if ctx.pages else ctx.new_page()
         if check:
-            page.set_content('<body style="background:#116547;color:white;font:40px sans-serif">Relay desktop test<input autofocus>')
+            show_desktop_page(page, '<body style="background:#116547;color:white;font:40px sans-serif">Relay desktop test<input autofocus>')
             page.wait_for_function("document.querySelector('input').value === 'relaytest'", timeout=90000)
             return
         def notice(title, message):
-            page.set_content(f"""<!doctype html><title>Relay desktop</title>
+            show_desktop_page(page, f"""<!doctype html><title>Relay desktop</title>
             <body style="margin:12vh auto;width:700px;background:#112321;color:#f2f7f3;font:22px/1.6 sans-serif">
             <small style="color:#a5efb0">RELAY / PRIVATE DESKTOP</small>
             <h1>{title}</h1><p>{message}</p>
@@ -66,6 +67,11 @@ def browser(home, check, preview):
             code=status[-1] if status else None
             summary='Instagram rate limited this server (429).' if code==429 else 'Instagram sign-in page unavailable.'
             print(summary,file=sys.stderr,flush=True)
+            # Chromium may still be committing chrome-error:// on the failed tab.
+            failed_page = page
+            page = ctx.new_page()
+            if not failed_page.is_closed():
+                failed_page.close()
             notice(summary,'No login was submitted. Try later or use Connect with Meta under Integrations.')
             raise SystemExit(1)
         uid, identity, _ = signin._watch(ctx, page, secrets.token_urlsafe(16))
