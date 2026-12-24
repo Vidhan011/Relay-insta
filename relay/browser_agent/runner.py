@@ -8,6 +8,8 @@ attempts to satisfy security checks.
 import os
 import sys
 
+from ..browser_runtime import persistent_context
+from ..meta import ProviderError
 from .policy import check_can_act, PolicyViolation
 from .audit import append_audit
 
@@ -47,39 +49,29 @@ def comment_on_own_post(post_url: str, text: str, *, confirm: str) -> dict:
     if len(text.strip()) == 0 or len(text) > 1000:
         raise PolicyViolation("Comment must be 1-1000 characters.")
 
-    try:
-        from playwright.sync_api import sync_playwright
-    except ImportError:
-        raise PolicyViolation("playwright is not installed. Run: .venv/bin/pip install playwright && .venv/bin/playwright install chromium")
-
     profile = state["profile_dir"]
     os.makedirs(profile, exist_ok=True)
-    with sync_playwright() as pw:
-        ctx = pw.chromium.launch_persistent_context(profile, headless=False, viewport={"width": 1280, "height": 900})
+    with persistent_context(profile, headless=False, viewport={"width": 1280, "height": 900}) as ctx:
         page = ctx.pages[0] if ctx.pages else ctx.new_page()
         page.goto(INSTAGRAM_HOME, wait_until="domcontentloaded")
         seen = _visible_handle(page)
         if seen.lower() != handle.lower():
             append_audit(handle, "comment", f"handle mismatch: saw {seen!r}", result="reauth_required", dry_run=not live, url=post_url)
-            ctx.close()
             raise PolicyViolation(f"Expected @{handle} but browser shows @{seen or 'unknown'}. Log in manually, then retry.")
         page.goto(post_url, wait_until="domcontentloaded", timeout=ACTION_TIMEOUT_MS)
         # Challenge/unexpected UI check: if a security dialog is present, abort.
         if page.locator("input[name='email'], input[name='phone'], form[id*='challenge']").count():
             append_audit(handle, "comment", "challenge detected", result="reauth_required", dry_run=not live, url=post_url)
-            ctx.close()
             raise PolicyViolation("Instagram presented a challenge. Stopping; resolve it in the app, then retry.")
         box = page.locator("textarea[aria-label], textarea[placeholder*='comment' i]").first
         box.wait_for(timeout=ACTION_TIMEOUT_MS)
         if not live:
             append_audit(handle, "comment", f"dry-run: would type {text!r}", result="ok", dry_run=True, url=post_url)
-            ctx.close()
             return {"dry_run": True, "handle": handle, "url": post_url}
         box.fill(text)
         page.keyboard.press("Enter")
         page.wait_for_timeout(3000)
         append_audit(handle, "comment", text, result="ok", dry_run=False, url=post_url)
-        ctx.close()
         return {"dry_run": False, "handle": handle, "url": post_url}
 
 
@@ -93,7 +85,7 @@ def main(argv=None) -> int:
     args = p.parse_args(argv)
     try:
         result = comment_on_own_post(args.url, args.text, confirm=args.confirm)
-    except PolicyViolation as exc:
+    except (PolicyViolation, ProviderError) as exc:
         print(f"blocked: {exc}", file=sys.stderr)
         return 2
     print(result)

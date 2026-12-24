@@ -7,6 +7,7 @@ import time
 from urllib.parse import urlsplit
 
 from playwright.sync_api import Error
+from .browser_runtime import persistent_context
 from .public_web import gateway, public_url
 
 START="""<!doctype html><title>Relay browser</title>
@@ -18,17 +19,14 @@ START="""<!doctype html><title>Relay browser</title>
 <p>This temporary session ends when you close the viewer.</p></body>"""
 
 
-def run(pw,home):
+def run(home):
     with gateway() as server:
-        ctx=pw.chromium.launch_persistent_context(str(home/'profile'),headless=False,
+        with persistent_context(str(home/'profile'),headless=False,
             proxy={'server':f'http://127.0.0.1:{server.server_address[1]}','bypass':'<-loopback>'},
             args=['--kiosk','--window-size=1366,960','--disable-sync','--disable-quic',
                   '--force-webrtc-ip-handling-policy=disable_non_proxied_udp'],
-            viewport={'width':1280,'height':800},accept_downloads=False,service_workers='block')
-        try:
+            viewport={'width':1280,'height':800},accept_downloads=False,service_workers='block') as ctx:
             investigate(ctx,server)
-        finally:
-            ctx.close()
 
 
 def investigate(ctx,server):

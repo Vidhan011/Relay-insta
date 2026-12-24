@@ -123,7 +123,6 @@ def _watch(ctx, page, token):
 
 
 def run(token):
-    from playwright.sync_api import sync_playwright
     from ..studio import tokens
     from .profile import session
 
@@ -131,13 +130,10 @@ def run(token):
     pending = profile_dir(key)
     write_status(token, state="waiting", pid=os.getpid())
     try:
-        with locked(key, timeout=5), sync_playwright() as pw:
-            ctx = launch(pw, pending, show=True)
+        with locked(key, timeout=5), launch(pending, show=True) as ctx:
             page = ctx.pages[0] if ctx.pages else ctx.new_page()
             page.goto(LOGIN_URL, wait_until="domcontentloaded", timeout=60_000)
             user_id, identity, last = _watch(ctx, page, token)
-            with contextlib.suppress(Exception):
-                ctx.close()
         if not user_id:
             write_status(token, state="cancelled", error="The window closed before Instagram finished signing in.")
             return 1

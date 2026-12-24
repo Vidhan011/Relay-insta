@@ -7,7 +7,8 @@ waitress==3.0.2
 anthropic==2.17.0
 PyYAML==6.0.2
 instagrapi>=3.2,<4
-# Browser-connected Instagram accounts (relay/igbrowser). After install: python -m playwright install chromium
+# CloakBrowser uses the Playwright Python driver.
+cloakbrowser==0.8.1
 playwright==1.65.3
 # Railway interactive browser viewer
 gunicorn==27.0.1

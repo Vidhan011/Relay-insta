@@ -22,61 +22,56 @@ IDLE_SECONDS = 300
 
 
 def browser(home, check, preview):
-    from playwright.sync_api import sync_playwright
     from .igbrowser.profile import LOGIN_URL, launch
     from .igbrowser import signin
     signin.log = lambda *_: None
-    with sync_playwright() as pw:
-        if preview and os.getenv('RELAY_EMBEDDED_DISPLAY') and not check:
-            from .web_preview import run
-            return run(pw,home)
-        ctx = launch(pw, home / 'profile', show=True)
+    if preview and os.getenv('RELAY_EMBEDDED_DISPLAY') and not check:
+        from .web_preview import run
+        return run(home)
+    with launch(home / 'profile', show=True) as ctx:
+        if os.getenv("RELAY_EMBEDDED_DISPLAY"):
+            from urllib.parse import urlsplit
+            def restrict(route):
+                url=urlsplit(route.request.url)
+                domains=('instagram.com','cdninstagram.com','fbcdn.net','facebook.com','fbsbx.com','hcaptcha.com','google.com','gstatic.com','recaptcha.net')
+                if not preview and url.scheme=='https' and any(url.hostname==d or (url.hostname or '').endswith('.'+d) for d in domains):
+                    route.continue_()
+                else:
+                    route.abort()
+            ctx.route('**/*',restrict)
+            ctx.route_web_socket('**/*',lambda route: route.close())
+        page = ctx.pages[0] if ctx.pages else ctx.new_page()
+        if check:
+            page.set_content('<body style="background:#116547;color:white;font:40px sans-serif">Relay desktop test<input autofocus>')
+            page.wait_for_function("document.querySelector('input').value === 'relaytest'", timeout=90000)
+            return
+        def notice(title, message):
+            page.set_content(f"""<!doctype html><title>Relay desktop</title>
+            <body style="margin:12vh auto;width:700px;background:#112321;color:#f2f7f3;font:22px/1.6 sans-serif">
+            <small style="color:#a5efb0">RELAY / PRIVATE DESKTOP</small>
+            <h1>{title}</h1><p>{message}</p>
+            <input style="padding:15px;font-size:20px;width:90%" placeholder="Test keyboard input here. No passwords.">
+            <p>Close the viewer when finished.</p></body>""")
+            page.wait_for_timeout(240000)
+        if preview:
+            notice('Connected to Railway','Click the field below and type to test the remote keyboard. This preview does not sign in or save a browser profile.')
+            return
+        status=[]
+        page.on("response",lambda r: status.append(r.status) if r.request.is_navigation_request() and r.frame==page.main_frame else None)
         try:
-            if os.getenv("RELAY_EMBEDDED_DISPLAY"):
-                from urllib.parse import urlsplit
-                def restrict(route):
-                    url=urlsplit(route.request.url)
-                    domains=('instagram.com','cdninstagram.com','fbcdn.net','facebook.com','fbsbx.com','hcaptcha.com','google.com','gstatic.com','recaptcha.net')
-                    if not preview and url.scheme=='https' and any(url.hostname==d or (url.hostname or '').endswith('.'+d) for d in domains):
-                        route.continue_()
-                    else:
-                        route.abort()
-                ctx.route('**/*',restrict)
-                ctx.route_web_socket('**/*',lambda route: route.close())
-            page = ctx.pages[0] if ctx.pages else ctx.new_page()
-            if check:
-                page.set_content('<body style="background:#116547;color:white;font:40px sans-serif">Relay desktop test<input autofocus>')
-                page.wait_for_function("document.querySelector('input').value === 'relaytest'", timeout=90000)
-                return
-            def notice(title, message):
-                page.set_content(f"""<!doctype html><title>Relay desktop</title>
-                <body style="margin:12vh auto;width:700px;background:#112321;color:#f2f7f3;font:22px/1.6 sans-serif">
-                <small style="color:#a5efb0">RELAY / PRIVATE DESKTOP</small>
-                <h1>{title}</h1><p>{message}</p>
-                <input style="padding:15px;font-size:20px;width:90%" placeholder="Test keyboard input here. No passwords.">
-                <p>Close the viewer when finished.</p></body>""")
-                page.wait_for_timeout(240000)
-            if preview:
-                notice('Connected to Railway','Click the field below and type to test the remote keyboard. This preview does not sign in or save a browser profile.')
-                return
-            status=[]
-            page.on("response",lambda r: status.append(r.status) if r.request.is_navigation_request() and r.frame==page.main_frame else None)
-            try:
-                response=page.goto(LOGIN_URL,wait_until='domcontentloaded',timeout=60000)
-                if response and response.status>=400:
-                    raise RuntimeError("HTTP error")
-            except Exception:
-                code=status[-1] if status else None
-                summary='Instagram rate limited this server (429).' if code==429 else 'Instagram sign-in page unavailable.'
-                print(summary,file=sys.stderr,flush=True)
-                notice(summary,'No login was submitted. Try later or use Connect with Meta under Integrations.')
-                raise SystemExit(1)
-            uid, identity, _ = signin._watch(ctx, page, secrets.token_urlsafe(16))
-            if not identity or str(identity['user_id']) != str(uid):
-                raise SystemExit('Sign-in not confirmed')
-            (home/'identity.json').write_text(json.dumps(identity))
-        finally:
-            ctx.close()
+            response=page.goto(LOGIN_URL,wait_until='domcontentloaded',timeout=60000)
+            if response and response.status>=400:
+                raise RuntimeError("HTTP error")
+        except Exception:
+            code=status[-1] if status else None
+            summary='Instagram rate limited this server (429).' if code==429 else 'Instagram sign-in page unavailable.'
+            print(summary,file=sys.stderr,flush=True)
+            notice(summary,'No login was submitted. Try later or use Connect with Meta under Integrations.')
+            raise SystemExit(1)
+        uid, identity, _ = signin._watch(ctx, page, secrets.token_urlsafe(16))
+        if not identity or str(identity['user_id']) != str(uid):
+            raise SystemExit('Sign-in not confirmed')
+        (home/'identity.json').write_text(json.dumps(identity))
 
 
 def wait_port(proc, port):
@@ -223,6 +218,10 @@ def main():
             os.chown(path,user.pw_uid,user.pw_gid)
             env={'PATH':'/usr/local/bin:/usr/bin:/bin','HOME':path,'LANG':'C.UTF-8',
                  'PLAYWRIGHT_BROWSERS_PATH':'/opt/relay-browsers','RELAY_DATA':path}
+            env['CLOAKBROWSER_CACHE_DIR']='/opt/relay-desktop-browser'
+            for name in ('RELAY_BROWSER_BACKEND','CLOAKBROWSER_LICENSE_KEY'):
+                if name in os.environ:
+                    env[name]=os.environ[name]
             command=['xvfb-run','-a','-s','-screen 0 1366x960x24 -nolisten tcp',sys.executable,
                      '-m','relay.desktop','--display']
             if args.embedded:

@@ -1,14 +1,15 @@
 # Relay Browser Agent (supervised, single account)
 
-A human logs in once to one account in a persistent Playwright profile; the agent
+A human logs in once to one account in a persistent CloakBrowser profile; the agent
 only acts after re-verifying the visible handle, under a daily cap, after you
 type a per-action confirmation. Challenges abort the run. There is no fleet
 mode, no evasion, no unattended action.
 
 ## Setup
 
-    python -m pip install playwright
-    python -m playwright install chromium
+    python -m pip install -r requirements.txt
+    python -m cloakbrowser login
+    python -m cloakbrowser install
 
 Set your handle (yours only), without @:
 

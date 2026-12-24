@@ -70,7 +70,7 @@ Live publishing is off by default. Before connecting an account, follow the [Ins
 
 | Connection in **Integrations** | Supported posts | Setup |
 | --- | --- | --- |
-| Browser sign-in | JPEG photos and MP4 reels | Run `python -m playwright install chromium` on the local host and sign in through the browser window. Browser writes use Claude and send screenshots of the signed-in page to the provider. |
+| Browser sign-in | JPEG photos and MP4 reels | Run `python -m cloakbrowser login` and `python -m cloakbrowser install` in the Relay environment, then sign in through the browser window. Browser writes use Claude and send screenshots of the signed-in page to the provider. |
 | Username and password | JPEG photos | RELAY uses the unofficial instagrapi client and encrypts credentials and session state at rest. Instagram may challenge or restrict the account. |
 
 Enable `META_LIVE_ENABLED=1` only when ready for live sends. Starting a live campaign requires approval and the confirmation text `PUBLISH LIVE`. **Settings → Publishing control → Stop publishing** blocks new dispatches. Requests already sent to Instagram may still complete. Check the account before retrying a job marked **Unknown outcome**.
@@ -100,3 +100,16 @@ Browser tests run against isolated simulation workspaces. See the [end-to-end te
 The OpenAPI operation catalog is served at [OpenAPI JSON](http://127.0.0.1:8765/api/v1/openapi.json). Dates entered without a timezone use Asia/Kolkata. Monetary API inputs use integer minor units. Cookie-authenticated writes require the `X-Relay-Action: 1` header.
 
 See [Architecture and delivery notes](docs/architecture.md) for verified behavior, limitations and the production checklist.
+
+## Runtime browser
+
+Relay defaults to CloakBrowser for Instagram sessions, the supervised agent and the remote preview.
+Set `CLOAKBROWSER_LICENSE_KEY` as a runtime secret in Railway or in the local Compose `.env`.
+Local Python users can use `python -m cloakbrowser login` instead. The first launch downloads the browser
+unless you already ran `python -m cloakbrowser install`. The Railway desktop and worker cache separate copies.
+Allow outbound access for downloads and license validation. Keep keys out of the image and source control.
+
+Back up existing browser profiles before switching engines. Sign in again if the session expires.
+To explicitly switch back, set `RELAY_BROWSER_BACKEND=chromium` and restart Relay.
+The image includes Chromium. For a local fallback run `python -m playwright install chromium`.
+The console E2E suite uses its own Playwright browsers.

@@ -59,3 +59,16 @@ The private browser uses an isolated Linux user. Relay stores the confirmed Chro
 The local script targets this production service instance. If the service is recreated, confirm the new destination with `railway ssh config --service relay --environment production --dry-run` before updating TARGET. Test the display, keyboard and mouse without connecting an account via `.venv/bin/python scripts/relay_desktop.py --check` on a workstation with Playwright Chromium installed. Keep Meta OAuth available for business accounts. The desktop does not enable live publishing or provision AI provider credentials.
 
 For an interactive four-minute preview with no automatic navigation or saved profile, use `python3 scripts/relay_desktop.py --preview`. If Instagram returns HTTP 429, pause sign-in attempts. A working desktop does not guarantee provider access. Use Connect with Meta for supported professional accounts. No automated login retry is scheduled.
+
+## Runtime browser
+
+Relay defaults to CloakBrowser for Instagram sessions, the supervised agent and the remote preview.
+Set `CLOAKBROWSER_LICENSE_KEY` as a runtime secret in Railway or in the local Compose `.env`.
+Local Python users can use `python -m cloakbrowser login` instead. The first launch downloads the browser
+unless you already ran `python -m cloakbrowser install`. The Railway desktop and worker cache separate copies.
+Allow outbound access for downloads and license validation. Keep keys out of the image and source control.
+
+Back up existing browser profiles before switching engines. Sign in again if the session expires.
+To explicitly switch back, set `RELAY_BROWSER_BACKEND=chromium` and restart Relay.
+The image includes Chromium. For a local fallback run `python -m playwright install chromium`.
+The console E2E suite uses its own Playwright browsers.

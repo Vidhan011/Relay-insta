@@ -7,6 +7,7 @@ import re
 import time
 from pathlib import Path
 
+from ..browser_runtime import persistent_context
 from .. import db as store
 from ..meta import ProviderError
 
@@ -56,7 +57,7 @@ def locked(key, timeout=180):
             fcntl.flock(handle, fcntl.LOCK_UN)
 
 
-def launch(pw, path, *, show=None):
+def launch(path, *, show=None):
     path.mkdir(parents=True, exist_ok=True, mode=0o700)
     extra = {}
     if show and os.getenv("RELAY_EMBEDDED_DISPLAY")=="1" and os.getenv("RELAY_DATA","").startswith("/tmp/relay-display-"):
@@ -64,8 +65,8 @@ def launch(pw, path, *, show=None):
     record = os.getenv("RELAY_BROWSER_RECORD_DIR")
     if record:  # opt-in screen recording of the automation browser, e.g. for demos
         Path(record).mkdir(parents=True, exist_ok=True)
-        extra = {"record_video_dir": record, "record_video_size": VIEWPORT}
-    return pw.chromium.launch_persistent_context(
+        extra.update(record_video_dir=record, record_video_size=VIEWPORT)
+    return persistent_context(
         str(path), headless=headless() if show is None else not show,
         viewport=VIEWPORT, device_scale_factor=1, locale="en-US", **extra)
 
@@ -73,24 +74,14 @@ def launch(pw, path, *, show=None):
 @contextlib.contextmanager
 def session(key, expected_user_id=None):
     """A signed-in page for the profile: yields (context, page)."""
-    try:
-        from playwright.sync_api import sync_playwright
-    except ImportError:
-        raise ProviderError("Playwright is not installed. Run: .venv/bin/pip install playwright && "
-                            ".venv/bin/python -m playwright install chromium") from None
     path = profile_dir(key)
     if not path.is_dir():
         raise ProviderError(REAUTH)
-    with locked(key), sync_playwright() as pw:
-        ctx = launch(pw, path)
-        try:
-            page = ctx.pages[0] if ctx.pages else ctx.new_page()
-            page.goto(HOME, wait_until="domcontentloaded", timeout=45_000)
-            ensure_signed_in(ctx, page, expected_user_id)
-            yield ctx, page
-        finally:
-            with contextlib.suppress(Exception):
-                ctx.close()
+    with locked(key), launch(path) as ctx:
+        page = ctx.pages[0] if ctx.pages else ctx.new_page()
+        page.goto(HOME, wait_until="domcontentloaded", timeout=45_000)
+        ensure_signed_in(ctx, page, expected_user_id)
+        yield ctx, page
 
 
 def cookies(ctx):

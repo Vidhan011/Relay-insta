@@ -1,4 +1,4 @@
-"""Read-only HTTPS diagnostics with fresh Playwright profiles, no logins or retries.
+"""Read-only HTTPS diagnostics with fresh Relay profiles, no logins or retries.
 
 Run from the project root with PYTHONPATH=. and a display (or xvfb-run -a).
 The agent's Instagram-only action guard stays in place. Public-site controls
@@ -13,7 +13,7 @@ import re
 from tempfile import TemporaryDirectory
 from urllib.parse import urlsplit
 
-from playwright.sync_api import sync_playwright, Error
+from playwright.sync_api import Error
 from relay.igbrowser import profile
 from relay.igbrowser.agent import _host_ok
 
@@ -27,13 +27,12 @@ def permitted(url):
     return u.scheme == 'https' and any(u.hostname == d or (u.hostname or '').endswith('.'+d) for d in DOMAINS)
 
 
-def probe(pw, root, target, viewer):
+def probe(root, target, viewer):
     host = urlsplit(target).hostname
     result = dict(host=host, viewer_allows=permitted(target), agent_allows=_host_ok(target),
                   mode='viewer' if viewer else 'headless control', responses=[], failed=Counter(),
                   blocked=Counter(), subresource_status=Counter())
-    context = profile.launch(pw, root / host, show=viewer)
-    try:
+    with profile.launch(root / host, show=viewer) as context:
         page = context.pages[0] if context.pages else context.new_page()
         result['browser'] = context.browser.version if context.browser else 'chromium'
         def route_request(route):
@@ -70,20 +69,18 @@ def probe(pw, root, target, viewer):
         except Error as exc:
             match=re.search(r'net::ERR_[A-Z_]+',str(exc))
             result['navigation_error']=match.group() if match else type(exc).__name__
-    finally:
-        context.close()
     return result
 
 
 def main():
     os.environ.pop('RELAY_BROWSER_RECORD_DIR',None)
-    with TemporaryDirectory(prefix='relay-display-') as folder, sync_playwright() as pw:
+    with TemporaryDirectory(prefix='relay-display-') as folder:
         root=Path(folder)
         os.environ['RELAY_DATA']=folder
         os.environ['RELAY_EMBEDDED_DISPLAY']='1'
         for url,viewer in ([(f'https://{h}/',False) for h in CONTROLS] +
                            [('https://www.google.com/',True),(profile.LOGIN_URL,True)]):
-            print(json.dumps({'utc':datetime.now(timezone.utc).isoformat(),**probe(pw,root,url,viewer)}),flush=True)
+            print(json.dumps({'utc':datetime.now(timezone.utc).isoformat(),**probe(root,url,viewer)}),flush=True)
 
 
 if __name__=='__main__':
