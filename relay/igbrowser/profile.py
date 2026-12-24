@@ -59,6 +59,8 @@ def locked(key, timeout=180):
 def launch(pw, path, *, show=None):
     path.mkdir(parents=True, exist_ok=True, mode=0o700)
     extra = {}
+    if show and os.getenv("RELAY_EMBEDDED_DISPLAY")=="1" and os.getenv("RELAY_DATA","").startswith("/tmp/relay-display-"):
+        extra.update(args=["--kiosk","--window-size=1366,960","--disable-sync"],accept_downloads=False)
     record = os.getenv("RELAY_BROWSER_RECORD_DIR")
     if record:  # opt-in screen recording of the automation browser, e.g. for demos
         Path(record).mkdir(parents=True, exist_ok=True)

@@ -1,6 +1,6 @@
 """Instagram private-API adapter (instagrapi).
 
-Replaces the official Graph API integration entirely.
+Business login and publishing are handled separately by relay.graph.
 
 - Connect accounts with an Instagram username + password; the instagrapi
   session state (device, uuids, cookies) is Fernet-encrypted and stored in
@@ -206,6 +206,9 @@ def connect(username, password, verification_code=""):
 
 
 def account_profile(account, connection):
+    if connection and connection.get("login_method")=="unified" and os.getenv("RELAY_META_OAUTH")=="1":
+        from . import graph
+        return graph.account_profile(account,connection)
     if browser(connection):
         return _ops().account_profile(account, connection)
     cl = client(account, connection)
@@ -219,6 +222,9 @@ def account_profile(account, connection):
 
 
 def check_connection(account, connection):
+    if connection and connection.get("login_method")=="unified" and os.getenv("RELAY_META_OAUTH")=="1":
+        from . import graph
+        return graph.account_profile(account,connection)
     if browser(connection):
         return _ops().check_connection(account, connection)
     cl = client(account, connection)
@@ -284,6 +290,9 @@ def create_media(account, connection, path, caption, *, alt_text="", ai_generate
 
 
 def verify(media_id, account, connection):
+    if connection and connection.get("login_method")=="unified" and os.getenv("RELAY_META_OAUTH")=="1":
+        from . import graph
+        return graph.verify_post(media_id,connection)
     if browser(connection):
         return _ops().verify(media_id, account, connection)
     cl = client(account, connection)

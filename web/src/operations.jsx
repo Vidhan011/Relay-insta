@@ -1,3 +1,4 @@
+import RemoteBrowser from './remote-browser.jsx';
 import React,{useEffect,useState} from 'react';
 import { Activity, ArrowRight, ArrowUpRight, AudioLines, Boxes, CircleStop, Download, FlaskConical, GitFork, Globe, Instagram, Pause, Play, Plus, Radio, ShieldCheck, TriangleAlert, Zap } from 'lucide-react';
 import { API, api, Badge, BrandIcon, Button, compact, DataTable, date, Definition, Drawer, Empty, Field, go, LinkButton, Load, Modal, money, number, PageHead, Pager, Panel, relative, SearchBox, Tabs, url, useData } from './common.jsx';
@@ -160,17 +161,20 @@ function ConnectPassword({toast,onDone}){
 export function Integrations({refresh,invalidate,toast}){
   const {data,error}=useData('/integrations',refresh,5000);
   const ig=data?.instagram;
+  const {data:ops}=useData('/operations/status',refresh,30000);
   return <><PageHead title="Integrations" description="Manage authorised platform connections and planning providers."/>
     {!ig?<Load error={error}/>:<div className="split">
-      <Panel title="Instagram" subtitle="Signed-in browser, or the private API via instagrapi" action={<span className="event-icon"><Instagram size={18}/></span>}><div className="panel-body stack">
+      <Panel title="Instagram" subtitle={ig.oauth?'Meta business login':'Signed-in browser, or the private API via instagrapi'} action={<span className="event-icon"><Instagram size={18}/></span>}><div className="panel-body stack">
         <Definition entries={[['Encryption key',ig.configured?'Configured':'Configuration required'],['Live publishing',ig.live_enabled?'Enabled':'Disabled'],['Connected accounts',ig.connections.length],['Pilot format','JPEG feed image']]}/>
-        {ig.configured?<><ConnectBrowser toast={toast} onDone={()=>invalidate()}/><details className="knowledge-item"><summary>Use username and password instead (instagrapi)</summary><ConnectPassword toast={toast} onDone={()=>invalidate()}/></details></>:<div className="notice">Set META_TOKEN_KEY (a Fernet key) in the server’s local .env file, then restart RELAY.</div>}
-        {ig.connections.length>0&&<p className="muted">Browser accounts act through their saved Chromium profile: Claude carries out each approved comment, reply or post on screen, and RELAY checks the result on Instagram. Password accounts use instagrapi. Automating Instagram is against its Terms of Service; keep volume low.</p>}
+        {ig.oauth?(ig.configured?<><a className="button primary" href="/api/v1/integrations/instagram/authorize">Connect with Meta</a><p className="muted">Choose the professional Instagram accounts to share. Reconnecting restores access to their campaign history. Only approved JPEG feed posts are supported through Meta.</p></>:<p>Meta login is awaiting app configuration.</p>):ig.configured?<><ConnectBrowser toast={toast} onDone={()=>invalidate()}/><details className="knowledge-item"><summary>Use username and password instead (instagrapi)</summary><ConnectPassword toast={toast} onDone={()=>invalidate()}/></details></>:<div className="notice">Set META_TOKEN_KEY (a Fernet key) in the server’s local .env file, then restart RELAY.</div>}
+        {!ig.oauth&&ig.connections.length>0&&<p className="muted">Browser accounts act through their saved Chromium profile: Claude carries out each approved comment, reply or post on screen, and RELAY checks the result on Instagram. Password accounts use instagrapi. Automating Instagram is against its Terms of Service; keep volume low.</p>}
         {ig.connections.map(c=><div className="item-button connection" key={c.id}><span><strong>@{c.handle}</strong>
-          <small>{(c.login_method==='browser'?'Browser sign-in':c.login_method==='instagram'?'Password (instagrapi)':'Old Meta login')+(c.voice_profile?' · voice profile @'+c.voice_profile:'')}</small>
+          <small>{(c.login_method==='browser'?'Browser sign-in':c.login_method==='instagram'?'Password (instagrapi)':ig.oauth?'Meta business login':'Old Meta login')+(c.voice_profile?' · voice profile @'+c.voice_profile:'')}</small>
           {c.refresh_error&&<small className="error-text">{c.refresh_error}</small>}</span>
           <span className="inline"><Button onClick={async()=>{try{const r=await api('/integrations/instagram/test','POST',{account_id:c.id});toast('Connection verified for @'+r.username+'.');}catch(err){toast(err.message,true);}}}>Test connection</Button></span></div>)}</div>
       </Panel>
+      {ig.embedded&&<RemoteBrowser refresh={invalidate}/>}
+      {ig.oauth&&ops&&<Panel title="Cloud operations"><Definition entries={[[ 'Worker', ops.worker_online?'Online':'Heartbeat overdue'],['Last heartbeat',ops.heartbeat||'Waiting'],['Latest database snapshot',ops.last_snapshot||'Pending'],['Unverified posts',ops.unverified]]}/></Panel>}
       <Panel title="Claude" subtitle="Content Studio drafts and plan advice" action={<span className="event-icon"><Zap size={18}/></span>}><div className="panel-body stack"><Definition entries={[[ 'Planner','Deterministic'],['Model',data.model||'Not configured (set ANTHROPIC_API_KEY)'],['Instagram actions','Browser accounts: computer use, verified after'],['Approval authority','Workspace operator']]}/><p className="muted">Claude drafts narrative arcs and posts in Content Studio, adds advice to saved plans, and carries out approved comments, replies and posts for browser-connected accounts. The deterministic planner runs without it, and every draft needs a person's approval before it can publish.</p></div></Panel>
     </div>}
   </>;

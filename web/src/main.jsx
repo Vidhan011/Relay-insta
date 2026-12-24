@@ -116,7 +116,7 @@ function SignIn({onSignIn}){
   return <div className="login"><form className="panel form-grid" onSubmit={async e=>{e.preventDefault();try{await api('/session','POST',{password});onSignIn();}catch(err){setError(err.message);}}}><a className="wordmark" href="#/campaigns"><Logo/><span>RELAY</span></a><h1>Open your workspace</h1><Field label="Workspace password"><input autoFocus required type="password" value={password} onChange={e=>set(e.target.value)}/></Field>{error&&<div className="form-error">{error}</div>}<Button type="submit" tone="primary">Sign in</Button></form></div>;
 }
 function App(){
-  const [page,id,tab]=useRoute(),[env,setEnvRaw]=useState(()=>localStorage.getItem('relay-env')||'simulation'),[theme,setThemeRaw]=useState(()=>localStorage.getItem('relay-theme')||'light');
+  const [page,id,tab]=useRoute(),[env,setEnvRaw]=useState(()=>localStorage.getItem('relay-env')||import.meta.env.VITE_RELAY_ENV||'simulation'),[theme,setThemeRaw]=useState(()=>localStorage.getItem('relay-theme')||'light');
   const [refresh,bump]=useState(0),[dialog,setDialog]=useState(null),[drawer,setDrawer]=useState(null),[palette,setPalette]=useState(false),[notice,setNotice]=useState(null),[days,setDays]=useState(30),[mobile,setMobile]=useState(false);
   const timeout=useRef();
   const [sessionRefresh,setSessionRefresh]=useState(0);

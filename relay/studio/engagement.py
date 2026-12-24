@@ -50,6 +50,8 @@ def comment_issue(c, account):
     conn = _connection(c, account)
     if not conn or not conn["token"]:
         return "Connect the account under Integrations."
+    if conn.get("login_method")=="unified" and os.getenv("RELAY_META_OAUTH")=="1":
+        return "Cross-account comments are unavailable with Meta business login."
     if meta.legacy(conn):
         return meta.LEGACY_MESSAGE
     return ""

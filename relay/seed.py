@@ -1,3 +1,4 @@
+import os
 import random
 
 from PIL import Image, ImageDraw, ImageFont
@@ -33,6 +34,8 @@ def artwork(key, brand, name, accent):
 
 def seed():
     migrate()
+    if os.getenv("RELAY_SEED_DEMO") == "0":
+        return
     with db(True) as c:
         seed_records(c)
 

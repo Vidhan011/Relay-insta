@@ -1,0 +1,12 @@
+.env
+.env.*
+.relay-env-*
+.venv/
+data/
+exports/
+.git/
+**/__pycache__/
+web/node_modules/
+web/dist/
+e2e/
+tests/

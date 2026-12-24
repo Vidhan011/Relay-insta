@@ -40,9 +40,11 @@ def check_permission(c, account):
     if account["status"] != "Ready":
         return account["status"]
     if account["environment"] == "live":
-        conn = one(c,"SELECT token FROM connections WHERE account_id=?",(account["id"],))
+        conn = one(c,"SELECT token,expires,login_method,scopes FROM connections WHERE account_id=?",(account["id"],))
         if not conn or not conn["token"]:
             return "Instagram account not connected. Connect it under Integrations."
+        if os.getenv("RELAY_META_OAUTH")=="1" and conn["login_method"]!="browser" and (conn["login_method"]!="unified" or conn["expires"]<=stamp() or "instagram_content_publish" not in load(conn["scopes"])):
+            return "Reconnect with Meta and grant publishing permission."
     return ""
 
 def publication_caption(asset):

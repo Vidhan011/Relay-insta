@@ -91,8 +91,12 @@ def perform_live(job,account,asset,connection):
         publish_started=True
         stage="photo_upload"
         diagnostics["media"]={"file":asset["file"],"bytes":asset_file.stat().st_size}
-        external=meta.create_media(account,connection,str(asset_file),publication_caption(asset),
-                                   alt_text=asset.get("alt_text") or "",ai_generated=bool(asset.get("ai_generated")))
+        if connection.get('login_method')=='unified' and os.getenv('RELAY_META_OAUTH')=='1':
+            from . import graph
+            external=graph.publish_photo(account,connection,asset,publication_caption(asset),job['campaign_id'])
+        else:
+            external=meta.create_media(account,connection,str(asset_file),publication_caption(asset),
+                                       alt_text=asset.get("alt_text") or "",ai_generated=bool(asset.get("ai_generated")))
         with db(True) as c:
             c.execute("UPDATE jobs SET external_id=? WHERE id=?",(external,job["id"]))
         stage="verify_post"
@@ -121,6 +125,9 @@ def studio_loop(stop):
             busy=content.run_next_task() is not None
             busy=engagement.tick() or busy
             if time.monotonic()>=next_refresh:
+                if os.getenv("RAILWAY_PROJECT_ID"):
+                    from .snapshots import snapshot
+                    snapshot()
                 tokens.refresh_due()
                 next_refresh=time.monotonic()+600
         except Exception:
