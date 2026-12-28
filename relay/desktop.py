@@ -224,10 +224,7 @@ def main():
             os.chown(path,user.pw_uid,user.pw_gid)
             env={'PATH':'/usr/local/bin:/usr/bin:/bin','HOME':path,'LANG':'C.UTF-8',
                  'PLAYWRIGHT_BROWSERS_PATH':'/opt/relay-browsers','RELAY_DATA':path}
-            env['CLOAKBROWSER_CACHE_DIR']='/opt/relay-desktop-browser'
-            for name in ('RELAY_BROWSER_BACKEND','CLOAKBROWSER_LICENSE_KEY'):
-                if name in os.environ:
-                    env[name]=os.environ[name]
+            env['RELAY_BROWSER_BACKEND']='chromium'
             command=['xvfb-run','-a','-s','-screen 0 1366x960x24 -nolisten tcp',sys.executable,
                      '-m','relay.desktop','--display']
             if args.embedded:

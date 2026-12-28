@@ -16,7 +16,7 @@ load_dotenv()
 from flask import redirect, Flask, abort, jsonify, render_template_string, request, send_from_directory, session
 from werkzeug.exceptions import HTTPException
 
-from . import media, meta, storyboard, graph
+from . import media, meta, storyboard, graph, browser_runtime, browserless
 from urllib.parse import urlparse
 from .db import MEDIA, ROOT, db, dump, emit, load, now, one, rows, set_setting, setting, stamp, uid
 from .seed import seed, seed_records
@@ -840,7 +840,7 @@ def integrations():
         connections=rows(c,"""SELECT accounts.id,accounts.handle,accounts.name,accounts.status,connections.refreshed,connections.refresh_error,connections.login_method,
                         (SELECT handle FROM voice_profiles WHERE voice_profiles.account_id=accounts.id) voice_profile
                         FROM accounts JOIN connections ON account_id=accounts.id WHERE accounts.environment='live'""")
-        return {"instagram":{"embedded":os.getenv("RELAY_EMBEDDED_DISPLAY")=="1","oauth":graph.enabled(),"configured":graph.configured() if graph.enabled() else meta.configured(),"live_enabled":os.getenv("META_LIVE_ENABLED")=="1",
+        return {"instagram":{"browserless":browser_runtime.remote(),"embedded":os.getenv("RELAY_EMBEDDED_DISPLAY")=="1","oauth":graph.enabled(),"configured":graph.configured() if graph.enabled() else meta.configured(),"live_enabled":os.getenv("META_LIVE_ENABLED")=="1",
                             "connections":connections},
                 "model":studio_claude.MODEL if studio_claude.available() else None}
 
@@ -911,7 +911,7 @@ def connect_password():
 
 @app.post(API+"/integrations/instagram/browser")
 def browser_signin_start():
-    if graph.enabled():abort(404)
+    if graph.enabled() or browser_runtime.remote():abort(404)
     body()
     if not meta.configured():
         raise Rejected("Set META_TOKEN_KEY (a Fernet key) in the server environment first.")
@@ -940,6 +940,7 @@ def check_connection():
 
 from .studio import claude as studio_claude, routes as studio_routes, tokens  # noqa: E402
 studio_routes.register(app,API,body,short,campaign_input)
+browserless.register(app,API,body)
 if os.getenv('RELAY_EMBEDDED_DISPLAY')=='1':
     from . import viewer
     viewer.register(app,API)

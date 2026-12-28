@@ -17,8 +17,9 @@ def main():
         os.chown('/data',user.pw_uid,user.pw_gid)
         os.chmod('/data',0o700)
         isolated=dict(user=user.pw_uid,group=user.pw_gid,extra_groups=[])
-        commands.append(([sys.executable,'-m','relay.display_broker'],{}))
-        os.environ['RELAY_EMBEDDED_DISPLAY']='1'
+        if os.getenv('RELAY_BROWSER_BACKEND', '').strip().lower() == 'chromium':
+            commands.append(([sys.executable,'-m','relay.display_broker'],{}))
+            os.environ['RELAY_EMBEDDED_DISPLAY']='1'
     else:
         os.environ.pop('RELAY_EMBEDDED_DISPLAY',None)
     os.environ['HOME']=user.pw_dir

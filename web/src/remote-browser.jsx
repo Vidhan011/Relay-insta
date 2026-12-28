@@ -135,3 +135,65 @@ export default function RemoteBrowser({refresh}){
     {mode&&<Viewer mode={mode} close={()=>setMode('')} refresh={refresh}/>}
   </Panel>;
 }
+
+export function Browserless({refresh}){
+  const dialog=useRef(null),active=useRef(null);
+  const [view,setView]=useState(null);
+  const [expanded,expand]=useState(false);
+  const status=(token,close=false)=>api('/browserless/status','POST',{token,close});
+  function release(){
+    const job=active.current;
+    active.current=null;
+    clearTimeout(job?.timer);
+    if(job?.token)status(job.token,true).catch(()=>{});
+  }
+  useEffect(()=>()=>release(),[]);
+  function close(){
+    release();
+    dialog.current.close();
+    setView(null);
+  }
+  async function start(mode){
+    const job={};
+    active.current=job;
+    setView({mode,state:'starting'});
+    dialog.current.showModal();
+    try{
+      const {token}=await api('/browserless','POST',{mode});
+      job.token=token;
+      if(active.current!==job)return await status(token,true);
+      async function poll(){
+        try{
+          const result=await status(token);
+          if(active.current!==job)return;
+          setView({...result,mode});
+          if(result.state==='connected')refresh();
+          else if(['starting','live','confirming'].includes(result.state))job.timer=setTimeout(poll,1500);
+        }catch(e){
+          if(active.current===job){release();setView({mode,error:e.message});}
+        }
+      }
+      await poll();
+    }catch(e){if(active.current===job)setView({mode,error:e.message});}
+  }
+  const messages={starting:'Opening Browserless…',confirming:'Confirming your Instagram account…',
+    connected:'Connected @'+view?.handle,ended:'Session ended. Open a new browser to try again.'};
+  return <Panel title="Remote browser" subtitle="Browserless Cloud" action={<Monitor size={19}/>}>
+    <div className="panel-body stack">
+      <p>Sign in to Instagram in a hosted browser. Relay saves encrypted session cookies for this account.</p>
+      <div className="inline"><Button tone="primary" icon={Monitor} onClick={()=>start('signin')}>Open browser</Button>
+        <Button onClick={()=>start('preview')}>Test controls</Button></div>
+      <p className="muted">You have up to 90 seconds to sign in. Have your verification code ready. Test controls opens a temporary keyboard and mouse test.</p>
+    </div>
+    {createPortal(<dialog ref={dialog} aria-label="Browserless" className={'remote-viewer'+(expanded?' expanded':'')} onCancel={e=>{e.preventDefault();close();}}>
+      <header><Monitor size={20}/><h2>{view?.mode==='preview'?'Test controls':'Instagram sign-in'}</h2>
+        <button className="icon-btn" aria-label="Toggle size" onClick={()=>expand(v=>!v)}>{expanded?<Minimize/>:<Maximize/>}</button>
+        <button className="icon-btn" aria-label="Close browser" onClick={close}><X/></button></header>
+      <div className="viewer-surface">
+        {view?.url?<iframe title="Browserless live browser" referrerPolicy="no-referrer" style={{width:'100%',height:'100%',border:0}} src={view.url}/>:
+          <div className="viewer-notice" role="status">{view?.error||messages[view?.state]}</div>}
+      </div>
+      <footer>{view?.mode==='preview'?'Use test text only.':'Wait for account confirmation before closing.'}</footer>
+    </dialog>,document.body)}
+  </Panel>;
+}

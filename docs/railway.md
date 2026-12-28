@@ -18,7 +18,7 @@ Verify the target with `railway status`. Deploy from a clean source directory us
 
 Set `RELAY_META_OAUTH=1`, `META_APP_ID`, `META_APP_SECRET`, `META_CONFIG_ID`, `META_GRAPH_VERSION`, `META_REDIRECT_URI` and an independent Fernet key in `META_TOKEN_KEY`. Register the exact callback URL in Meta's business login configuration. For this deployment the URL is
 `https://relay-production-1004f3c6.up.railway.app/api/v1/integrations/instagram/callback`.
-Open Integrations and choose Connect with Meta. Use the same browser throughout authorization. Grant the selected business accounts profile and content publishing permissions. Test each connection. Accounts without publishing permission remain in Review. Dashboard password and local browser launch routes are disabled in this mode. Administrators can also use the SSH desktop below.
+Open Integrations and choose Connect with Meta. Use the same browser throughout authorization. Grant the selected business accounts profile and content publishing permissions. Test each connection. Accounts without publishing permission remain in Review. Dashboard password and local browser launch routes are disabled in this mode. Browserless sign-in is available separately under Remote browser.
 
 Publishing stays disabled until an operator explicitly enables `META_LIVE_ENABLED=1`. Inspect pending jobs before doing this. The Graph adapter supports approved non-AI JPEG feed posts only. It hands Meta a signed image link valid for 15 minutes. Reels and cross-account comments are unsupported in this mode. Do not requeue an uncertain result without checking Instagram.
 
@@ -28,7 +28,9 @@ The authenticated endpoint `/api/v1/operations/status` returns the worker heartb
 
 The one-time local recovery archive at `data/cloud-recovery/history.zip` captures the imported live campaign history and media, excluding sessions and credentials. This is not a rolling backup. To reproduce it from a local source, run `python scripts/cloud_history.py export data NEW.zip` with a fresh filename. To restore, initialize a fresh, empty database with the same schema and demo seeding disabled, stop the workers, then run `META_LIVE_ENABLED=0 python scripts/cloud_history.py restore /path/to/data NEW.zip`. Confirm integrity and counts before restarting. The utility disconnects account records, blocks unsent jobs, removes pending comment approvals and pauses running campaigns.
 
-## In-dashboard remote browser
+## Optional local Chromium viewer
+
+The following desktop, network diagnostics and SSH instructions apply only with `RELAY_BROWSER_BACKEND=chromium`. See Runtime browser below for the default Browserless setup.
 
 Open Integrations → Remote browser. Choose Test controls for a temporary public HTTPS browser, or Open browser to manually sign into Instagram. Input and display stay inside the dashboard. Closing the dialog releases the session. Confirm the account appears in Integrations before relying on it. Meta login remains available. Instagram can rate-limit requests originating from Railway.
 
@@ -44,7 +46,7 @@ Only the embedded preview uses the public HTTPS gateway. It accepts port 443 and
 
 The Instagram flow and action agent retain separate restrictions. Do not use the preview to repeat a rate-limited login. The optional SSH diagnostic preview below remains offline.
 
-## Optional SSH desktop
+## Optional SSH desktop (Chromium only)
 
 From the Relay checkout on a trusted PC with Python 3, OpenSSH, a graphical browser, and a registered Railway SSH key, run:
 
@@ -62,13 +64,10 @@ For an interactive four-minute preview with no automatic navigation or saved pro
 
 ## Runtime browser
 
-Relay defaults to CloakBrowser for Instagram sessions, the supervised agent and the remote preview.
-Set `CLOAKBROWSER_LICENSE_KEY` as a runtime secret in Railway or in the local Compose `.env`.
-Local Python users can use `python -m cloakbrowser login` instead. The first launch downloads the browser
-unless you already ran `python -m cloakbrowser install`. The Railway desktop and worker cache separate copies.
-Allow outbound access for downloads and license validation. Keep keys out of the image and source control.
+Relay defaults to Browserless Cloud. Set `BROWSERLESS_TOKEN` and a stable Fernet `META_TOKEN_KEY` in the server environment or local `.env`. Remove any previous backend override or set `RELAY_BROWSER_BACKEND=browserless`. Restart the server and worker. Keep both keys private.
 
-Back up existing browser profiles before switching engines. Sign in again if the session expires.
-To explicitly switch back, set `RELAY_BROWSER_BACKEND=chromium` and restart Relay.
-The image includes Chromium. For a local fallback run `python -m playwright install chromium`.
-The console E2E suite uses its own Playwright browsers.
+Open Integrations → Remote browser → Test controls to check typing and clicks. Close it, then choose Open browser and complete Instagram sign-in and 2FA. Wait for confirmation and use Test connection to verify a fresh browser can reuse the login. Existing local profiles need a new sign-in.
+
+Browserless hosts the browser and handles login input. Relay saves only encrypted Instagram cookies under the account profile and restores them in a fresh browser for later jobs. Treat live viewer links as credentials. One interactive viewer runs at a time. The free-tier configuration allows 90 seconds for interaction and 120 seconds per browser, including navigation and verification. Longer AI jobs may time out. Check Instagram before retrying any uncertain publish.
+
+For local Chromium only, set `RELAY_BROWSER_BACKEND=chromium` and install Chromium with `python -m playwright install chromium` outside Docker. The console E2E suite uses its own Playwright browsers.

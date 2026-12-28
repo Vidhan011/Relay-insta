@@ -70,7 +70,7 @@ Live publishing is off by default. Before connecting an account, follow the [Ins
 
 | Connection in **Integrations** | Supported posts | Setup |
 | --- | --- | --- |
-| Browser sign-in | JPEG photos and MP4 reels | Run `python -m cloakbrowser login` and `python -m cloakbrowser install` in the Relay environment, then sign in through the browser window. Browser writes use Claude and send screenshots of the signed-in page to the provider. |
+| Browser sign-in | JPEG photos and MP4 reels | Set `BROWSERLESS_TOKEN` and `META_TOKEN_KEY`, then open Integrations → Remote browser. Browser writes use Claude and send screenshots of the signed-in page to the provider. |
 | Username and password | JPEG photos | RELAY uses the unofficial instagrapi client and encrypts credentials and session state at rest. Instagram may challenge or restrict the account. |
 
 Enable `META_LIVE_ENABLED=1` only when ready for live sends. Starting a live campaign requires approval and the confirmation text `PUBLISH LIVE`. **Settings → Publishing control → Stop publishing** blocks new dispatches. Requests already sent to Instagram may still complete. Check the account before retrying a job marked **Unknown outcome**.
@@ -103,13 +103,10 @@ See [Architecture and delivery notes](docs/architecture.md) for verified behavio
 
 ## Runtime browser
 
-Relay defaults to CloakBrowser for Instagram sessions, the supervised agent and the remote preview.
-Set `CLOAKBROWSER_LICENSE_KEY` as a runtime secret in Railway or in the local Compose `.env`.
-Local Python users can use `python -m cloakbrowser login` instead. The first launch downloads the browser
-unless you already ran `python -m cloakbrowser install`. The Railway desktop and worker cache separate copies.
-Allow outbound access for downloads and license validation. Keep keys out of the image and source control.
+Relay defaults to Browserless Cloud. Set `BROWSERLESS_TOKEN` and a stable Fernet `META_TOKEN_KEY` in the server environment or local `.env`. Remove any previous backend override or set `RELAY_BROWSER_BACKEND=browserless`. Restart the server and worker. Keep both keys private.
 
-Back up existing browser profiles before switching engines. Sign in again if the session expires.
-To explicitly switch back, set `RELAY_BROWSER_BACKEND=chromium` and restart Relay.
-The image includes Chromium. For a local fallback run `python -m playwright install chromium`.
-The console E2E suite uses its own Playwright browsers.
+Open Integrations → Remote browser → Test controls to check typing and clicks. Close it, then choose Open browser and complete Instagram sign-in and 2FA. Wait for confirmation and use Test connection to verify a fresh browser can reuse the login. Existing local profiles need a new sign-in.
+
+Browserless hosts the browser and handles login input. Relay saves only encrypted Instagram cookies under the account profile and restores them in a fresh browser for later jobs. Treat live viewer links as credentials. One interactive viewer runs at a time. The free-tier configuration allows 90 seconds for interaction and 120 seconds per browser, including navigation and verification. Longer AI jobs may time out. Check Instagram before retrying any uncertain publish.
+
+For local Chromium only, set `RELAY_BROWSER_BACKEND=chromium` and install Chromium with `python -m playwright install chromium` outside Docker. The console E2E suite uses its own Playwright browsers.

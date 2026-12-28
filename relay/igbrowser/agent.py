@@ -19,9 +19,12 @@ either: callers verify the result by reading Instagram back.
 """
 import base64
 import logging
+import mimetypes
 import time
+from pathlib import Path
 from urllib.parse import urlparse
 
+from ..browser_runtime import remote
 from ..meta import ProviderError
 from ..studio import claude
 from .profile import REAUTH, on_security_page
@@ -105,7 +108,12 @@ class Executor:
 
     def _choose(self, chooser):
         if self.upload and not self.uploaded:
-            chooser.set_files(self.upload)
+            if remote():
+                path = Path(self.upload)
+                chooser.set_files({"name": path.name, "buffer": path.read_bytes(),
+                                   "mimeType": mimetypes.guess_type(path.name)[0] or "application/octet-stream"})
+            else:
+                chooser.set_files(self.upload)
             self.uploaded = True
         else:
             LOG.warning("Refused a file chooser: no approved upload is pending.")

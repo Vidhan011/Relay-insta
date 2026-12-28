@@ -77,6 +77,8 @@ def comment_on_own_post(post_url: str, text: str, *, confirm: str) -> dict:
 
 def main(argv=None) -> int:
     import argparse
+    from dotenv import load_dotenv
+    load_dotenv()
     p = argparse.ArgumentParser(description="Supervised single-account Instagram browser agent")
     p.add_argument("--action", required=True, choices=["comment"])
     p.add_argument("--url", required=True)

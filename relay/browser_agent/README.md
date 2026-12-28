@@ -1,6 +1,6 @@
 # Relay Browser Agent (supervised, single account)
 
-A human logs in once to one account in a persistent CloakBrowser profile; the agent
+A human logs in once to one account in a Browserless session; the agent
 only acts after re-verifying the visible handle, under a daily cap, after you
 type a per-action confirmation. Challenges abort the run. There is no fleet
 mode, no evasion, no unattended action.
@@ -8,8 +8,8 @@ mode, no evasion, no unattended action.
 ## Setup
 
     python -m pip install -r requirements.txt
-    python -m cloakbrowser login
-    python -m cloakbrowser install
+
+Set `BROWSERLESS_TOKEN` and `META_TOKEN_KEY` in the server environment. Sign in through Integrations and set `profile_dir` in the agent state to that account’s `data/browser_profiles/<instagram-user-id>` directory.
 
 Set your handle (yours only), without @:
 
