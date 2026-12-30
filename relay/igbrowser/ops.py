@@ -1,8 +1,5 @@
 """The relay.meta operations for browser-connected accounts.
 
-Same signatures and return shapes as the instagrapi versions in relay.meta,
-so the worker and engagement code don't change.
-
 Reads don't call Instagram endpoints directly: most of the old /api/v1 web
 endpoints now return 404, and the GraphQL query ids change often. Instead
 RELAY opens the real profile or post page and harvests the JSON the page
@@ -26,16 +23,16 @@ _codes = {}  # media pk -> shortcode, remembered from posts RELAY has seen or pu
 
 def profile_key(connection):
     try:
-        data = json.loads(cipher().decrypt(connection["token"]).decode())
-        return str(data["profile"])
-    except ProviderError:
-        raise
+        return str(json.loads(cipher().decrypt(connection["token"]).decode())["profile"])
     except Exception:
-        raise ProviderError("This browser connection is damaged. Sign in again with the browser.") from None
+        raise ProviderError("Verify this account again in Accounts.") from None
 
 
 def _open(account, connection):
-    return session(profile_key(connection), account.get("external_id"), profile_name=account.get("handle"))
+    key = profile_key(connection)
+    if not key.isdigit() or key != str(account.get("external_id")) or not connection.get("cloud_name"):
+        raise ProviderError("The saved profile does not match the account. Verify it in Accounts.")
+    return session(key, key, profile_name=connection["cloud_name"])
 
 
 def pk_to_shortcode(pk):
@@ -112,8 +109,10 @@ class Harvest:
                     _codes[str(x["pk"])] = x["code"]
                 elif "pk" in x and "text" in x and isinstance(x.get("user"), dict) and "code" not in x:
                     comments[str(x["pk"])] = x
-                elif "username" in x and "follower_count" in x and (x.get("pk") or x.get("id")):
-                    users[str(x.get("pk") or x.get("id"))] = x
+                elif "username" in x and (x.get("pk") or x.get("id")):
+                    key = str(x.get("pk") or x.get("id"))
+                    if key not in users or "follower_count" in x:
+                        users[key] = x
                 for v in x.values():
                     walk(v)
             elif isinstance(x, list):
@@ -163,38 +162,20 @@ def _nav_username(page):
     return None
 
 
-def identify(page, user_id, log=None):
+def identify(page, user_id):
     """Username and followers of the signed-in user (ds_user_id), cross-checked by id."""
-    log = log or (lambda message: None)
     if not (page.url or "").startswith(HOME) or "/accounts/" in page.url:
         page.goto(HOME, wait_until="domcontentloaded", timeout=45_000)
     username = _nav_username(page)
-    log(f"identify: sidebar profile link gave {username!r}")
-    if not username:
-        raise ProviderError("Signed in, but RELAY could not read which account it is.")
-    followers = None
-    try:
-        _, _, users = _visit(page, f"{HOME}{username}/")
-        user = users.get(str(user_id))
-        if user is None and any(u.get("username") == username for u in users.values()):
-            raise ProviderError(f"@{username} does not match the signed-in account.")
-        followers = (user or {}).get("follower_count")
-    except ProviderError as error:
-        if "does not match" in str(error):
-            raise
-        log(f"identify: profile page read failed: {error}")
+    if not username or not re.fullmatch(r"[A-Za-z0-9._]{1,30}", username):
+        raise ProviderError("Relay could not read the signed-in Instagram handle.")
+    _, _, users = _visit(page, f"{HOME}{username}/")
+    user = users.get(str(user_id))
+    if not user or (user.get("username") or "").casefold() != username.casefold():
+        raise ProviderError("Instagram did not confirm the handle and account ID. Verify the login in Browserless.")
+    followers = user.get("follower_count")
     return {"user_id": str(user_id), "username": username,
             "followers_count": followers if type(followers) is int else None}
-
-
-def account_profile(account, connection):
-    with _open(account, connection) as (ctx, page):
-        return identify(page, ensure_signed_in(ctx, page, account.get("external_id")))
-
-
-def check_connection(account, connection):
-    profile = account_profile(account, connection)
-    return {"username": profile["username"], "user_id": profile["user_id"]}
 
 
 # ---------------------------------------------------------------- reads
@@ -296,7 +277,7 @@ def _comment(account, connection, media_id, message, comment_id=None):
         harvest = Harvest(page)
         try:
             page.goto(link, wait_until="domcontentloaded", timeout=45_000)
-            ensure_signed_in(ctx, page)
+            ensure_signed_in(ctx, page, account.get("external_id"))
             page.wait_for_timeout(3500)
             parent = None
             if comment_id:
@@ -396,6 +377,6 @@ def create_media(account, connection, path, caption, *, alt_text="", ai_generate
                         "Check the profile before any retry.", uncertain=True)
 
 
-__all__ = ["account_profile", "check_connection", "list_media", "media_info_by_url", "verify", "list_comments",
+__all__ = ["list_media", "media_info_by_url", "verify", "list_comments",
            "reply_comment", "create_comment", "create_media", "identify", "profile_key", "shortcode_to_pk",
            "pk_to_shortcode"]

@@ -10,3 +10,4 @@ __pycache__/
 .DS_Store
 e2e/reports/
 !e2e/.env.browserstack.example
+.worktrees/

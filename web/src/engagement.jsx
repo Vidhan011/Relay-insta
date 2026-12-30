@@ -89,11 +89,11 @@ export default function Engagement({env,refresh,invalidate,toast}){
   return <>
     <PageHead label="WORKSPACE" title="Engagement" description="Replies to comments on your posts, drafted by Claude in each account's voice. You approve them, or turn on auto-reply per post. Flagged comments always wait for you."
       actions={env==='live'&&<Button icon={Link2} onClick={()=>setDialog({kind:'comment'})}>Comment on a post by link</Button>}/>
-    {env==='live'&&<div className="notice section-gap">Live replies and comments are sent only while META_LIVE_ENABLED=1, and never during an emergency stop. Instagram’s private API can rate-limit or block the account; keep comment volume low.</div>}
-    {!accounts.length?<Panel><Empty icon={MessageCircle} title="No accounts that can comment" text={env==='live'?'Connect an Instagram account under Integrations.':'Restore fictional authorisations in Settings.'}/></Panel>:<>
+    {env==='live'&&<div className="notice section-gap">Live replies and comments are sent only while META_LIVE_ENABLED=1, and never during an emergency stop. Instagram can restrict automated activity. Review replies before sending.</div>}
+    {!accounts.length?<Panel><Empty icon={MessageCircle} title="No accounts that can comment" text={env==='live'?'Open Accounts, sync Browserless profiles, then verify the Instagram account.':'Restore fictional authorisations in Settings.'}/></Panel>:<>
     <div className="toolbar section-gap"><Field label="Account"><select value={selected?.id||''} onChange={e=>setAccount(e.target.value)}>{accounts.map(a=><option key={a.id} value={a.id}>@{a.handle}</option>)}</select></Field>
       <Button icon={RefreshCw} onClick={async()=>{try{const r=await api('/engagement/accounts/'+selected.id+'/sync','POST');invalidate();toast(r.synced+' posts loaded.');}catch(err){toast(err.message,true);}}}>Load recent posts</Button></div>
-    {selected?.comment_issue&&<div className="notice warning section-gap" role="alert"><span>{selected.comment_issue} Fix it under Integrations, then test the connection.</span></div>}
+    {selected?.comment_issue&&<div className="notice warning section-gap" role="alert"><span>{selected.comment_issue} Check the login in Browserless, then verify it in Accounts.</span></div>}
     <div className="engage-layout">
       <section className="engage-posts">{!posts.length?<Panel><Empty icon={RefreshCw} title="No posts loaded" text={env==='simulation'?'Publish a simulation campaign for this account, then load its posts.':'Select Load recent posts.'}/></Panel>:
         posts.map(p=><PostCard key={p.id} post={p} env={env} toast={toast} invalidate={invalidate} onComment={post=>setDialog({kind:'comment',post})} onSimulate={post=>setDialog({kind:'simulate',post})}/>)}</section>

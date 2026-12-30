@@ -64,5 +64,3 @@ Add a function decorated with `@scenario` in `e2e/scenarios.py`. It receives a `
 Pick data that no other scenario mutates. The harness's own unit tests are in `tests/test_e2e_harness.py`.
 
 ## Scope
-
-This suite tests the RELAY application. `relay/browser_agent` (the supervised single-account Instagram agent) is deliberately not run here, and it should never be run on BrowserStack or in parallel across accounts.

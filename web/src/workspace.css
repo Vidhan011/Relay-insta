@@ -42,11 +42,6 @@ h2{letter-spacing:-.022em}
 .nav a.current{color:var(--accent-text);background:var(--accent-soft);font-weight:620}
 .nav a svg,.nav-more svg{stroke-width:1.8}
 .nav-counter{margin-left:auto;background:var(--accent-soft);color:var(--accent-text);font-size:11px;font-weight:630;border-radius:5px;padding:2px 6px}
-.nav-more summary{list-style:none}
-.nav-more summary::-webkit-details-marker{display:none}
-.nav-more summary svg:last-child{margin-left:auto}
-.nav-more[open] summary svg:last-child{transform:rotate(180deg)}
-.nav-more a{font-size:13px;padding-left:20px;height:34px}
 .nav-group{margin-bottom:6px}
 .nav-bottom{margin-top:auto;padding-top:28px}
 .shortcuts a{height:33px;font-size:13px}

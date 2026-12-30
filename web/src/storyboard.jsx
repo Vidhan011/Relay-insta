@@ -170,7 +170,7 @@ function Composer({cp,card,posts,close,save}){
             {commenter&&!author&&<option disabled value={commenter}>{card.commenter_handle?'@'+card.commenter_handle:'Account unavailable'}</option>}
             {accounts.data?.filter(a=>a.id!==chosen?.account_id||a.id===commenter).map(a=><option key={a.id} value={a.id} disabled={a.status!=='Ready'}>@{a.handle}{a.status!=='Ready'?' · '+a.status:''}</option>)}
           </select></Field>}
-          {post&&accounts.data&&!accounts.data.some(a=>a.status==='Ready')&&<a className="text-button" href="#/integrations">Connect a publishing account</a>}
+          {post&&accounts.data&&!accounts.data.some(a=>a.status==='Ready')&&<a className="text-button" href="#/network">Manage publishing accounts</a>}
           {generate&&<WriterFields cp={cp} kind={card.kind} value={writer} change={setWriter}/>}
           {post&&<Field label="Media"><select value={asset} onChange={e=>{setAsset(e.target.value);setFile(null);if(!text)setText(media.find(a=>a.id===e.target.value)?.caption||'');}}>
             <option value="">Attach later</option><option value="upload">Upload new media</option>{media.map(a=><option key={a.id} value={a.id}>{a.name} · {a.status}</option>)}

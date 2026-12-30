@@ -7,8 +7,8 @@ from types import SimpleNamespace as NS
 from unittest.mock import MagicMock, patch
 
 from relay import db as store, meta
-from relay.igbrowser import agent, ops, profile, signin
-from relay.studio import tokens
+from relay.igbrowser import agent, ops, profile
+from relay import browserless
 from tests import test_studio
 
 
@@ -133,7 +133,7 @@ class BrowserConnectionTests(unittest.TestCase):
     setUp = test_studio.StudioTests.setUp
 
     def connect(self):
-        aid = tokens.connect_browser({"user_id": "4242", "username": "browseracct", "followers_count": 10})
+        aid = browserless.connect_browser({"user_id": "4242", "username": "browseracct", "followers_count": 10}, "id1", "alias")
         with store.db() as c:
             return aid, store.one(c, "SELECT * FROM accounts WHERE id=?", (aid,)), \
                 store.one(c, "SELECT * FROM connections WHERE account_id=?", (aid,))
@@ -142,7 +142,7 @@ class BrowserConnectionTests(unittest.TestCase):
         aid, account, conn = self.connect()
         self.assertEqual(conn["login_method"], meta.BROWSER_LOGIN_METHOD)
         self.assertTrue(meta.browser(conn))
-        self.assertFalse(meta.legacy(conn))
+        self.assertEqual(conn["cloud_name"], "alias")
         self.assertEqual(ops.profile_key(conn), "4242")
         self.assertEqual(account["external_id"], "4242")
         self.assertIsNone(conn["session"])
@@ -206,17 +206,6 @@ class BrowserConnectionTests(unittest.TestCase):
         self.assertEqual([i["id"] for i in items], ["1_4242"])
         self.assertEqual(ops.pk_to_shortcode(4046921022013954046), "DgpjTpfM9f-")
 
-    def test_signin_status_reports_dead_process(self):
-        with patch.dict(os.environ, {"RELAY_BROWSER_PROFILES": str(store.DATA / "bp")}):
-            signin.write_status("tok_12345678", state="waiting", pid=2 ** 22 + 7)
-            self.assertEqual(signin.read_status("tok_12345678")["state"], "failed")
-            self.assertIsNone(signin.read_status("../../etc"))
-
-
-if __name__ == "__main__":
-    unittest.main()
-
-
 class VideoPublishTests(unittest.TestCase):
     setUp = test_studio.StudioTests.setUp
 
@@ -236,12 +225,6 @@ class VideoPublishTests(unittest.TestCase):
         self.assertIn("reel", task)
         self.assertNotIn("photo post", task)
         self.assertEqual(run.call_args.kwargs["upload"], os.path.realpath(path))
-
-    def test_password_connections_refuse_video(self):
-        with patch.object(meta, "browser", return_value=False), patch.object(meta, "client") as client:
-            with self.assertRaises(meta.ProviderError):
-                meta.create_media({}, {}, "/tmp/clip.mp4", "caption")
-        client.assert_not_called()
 
     def test_live_publishing_accepts_mp4_but_not_png(self):
         from relay.workflow import asset_issues

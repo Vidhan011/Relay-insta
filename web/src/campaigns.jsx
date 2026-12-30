@@ -199,7 +199,7 @@ export function JobRows({jobs,onSelect}){
 export function CampaignDetail({cid,env,starred,toggleStar,tab='Storyboard',refresh,invalidate,toast,onEdit,onJob,onAsset}){
   const {data:cp,error}=useData('/campaigns/'+cid,refresh,1500);
   const stats=useData(tab==='Performance'?'/analytics/campaigns/'+cid:null,refresh,2600).data;
-  const [working,setWorking]=useState(false),[confirm,setConfirm]=useState(''),[query,setQuery]=useState(''),[answer,setAnswer]=useState('');
+  const [working,setWorking]=useState(false),[confirm,setConfirm]=useState('');
   if(!cp)return <Load error={error}/>;
   if(cp.environment!==env)return <Panel><Empty title="Different environment" text={'This campaign belongs to '+cp.environment+'. Switch environments or return to your campaign list.'}/><div className="panel-body"><Button onClick={()=>go('/campaigns')}>Campaigns</Button></div></Panel>;
   const current=cp.state, run=cp.run?.status==='Superseded'?null:cp.run;
@@ -240,7 +240,6 @@ export function CampaignDetail({cid,env,starred,toggleStar,tab='Storyboard',refr
         {actions.includes('archive')&&<Button disabled={working} onClick={()=>action('archive')}>Archive campaign</Button>}
         {actions.includes('cancel')&&<Button tone="danger" onClick={()=>setConfirm('cancel')}>Cancel campaign</Button>}
       </div></div></Panel>
-      <Panel title="Campaign assistant" subtitle="Answers from workspace records" className="full-width"><form className="panel-body inline" onSubmit={async e=>{e.preventDefault();try{setAnswer((await api('/assistant/query','POST',{campaign_id:cid,query})).answer);}catch(err){setAnswer(err.message);}}}><input aria-label="Campaign question" value={query} onChange={e=>setQuery(e.target.value)} required placeholder="What’s next? Which accounts were excluded?"/><Button type="submit">Ask</Button></form>{answer&&<p className="assistant-answer">{answer}</p>}</Panel>
     </div>}
     {tab==='Strategy'&&<div className="split"><Panel title="Campaign plan" subtitle={run?'Version '+run.version:'Generate a deterministic campaign plan'} action={actions.includes('generate-plan')&&run&&<Button icon={GitFork} disabled={working} onClick={()=>action('generate-plan')}>Regenerate</Button>}><div className="panel-body">{run?<PlanSummary run={run} currency={cp.currency}/>:<Empty icon={GitFork} title="No plan generated"/>}</div></Panel><Panel title="Specialist decisions"><AgentSteps run={run}/></Panel></div>}
     {tab==='Distribution'&&<Panel title="Proposed creative assignments" subtitle={cp.assignments.length+' assignments in the latest plan'}>{cp.assignments.length?<DataTable columns={['Creator','Market','Creative','Format','Compensation']}>{cp.assignments.map(a=><tr key={a.id}><td>@{a.handle}</td><td>{a.market}</td><td>{a.asset}</td><td>{a.format}</td><td className="mono">{money(a.fee,cp.currency)}</td></tr>)}</DataTable>:<Empty title="No assignments" text="Generate a campaign plan to match approved assets and accounts."/>}</Panel>}

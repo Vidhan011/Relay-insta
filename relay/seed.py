@@ -34,7 +34,7 @@ def artwork(key, brand, name, accent):
 
 def seed():
     migrate()
-    if os.getenv("RELAY_SEED_DEMO") == "0":
+    if os.getenv("RELAY_SEED_DEMO", "0" if os.getenv("BROWSERLESS_TOKEN") else "1") == "0":
         return
     with db(True) as c:
         seed_records(c)
@@ -58,7 +58,7 @@ def seed_records(c):
     for category in CATEGORIES:
         group = f"group-{CATEGORIES.index(category)}"
         c.execute("INSERT OR IGNORE INTO groups VALUES (?,?,?)",(group,category,stamp()))
-        c.execute("INSERT INTO group_members SELECT ?,id FROM accounts WHERE category=?",(group,category))
+        c.execute("INSERT INTO group_members SELECT ?,id FROM accounts WHERE environment='simulation' AND category=?",(group,category))
     for index,(key, brand, name, objective, state, budget, color) in enumerate(PROJECTS):
         bid, aid, cid, rid = f"brand-{brand.lower().replace(' ','-')}", f"asset-{key}", f"RLY-{240+int(key):03}", f"run-{key}"
         c.execute("INSERT OR IGNORE INTO brands VALUES (?,?,?,?)", (bid,brand,"Use approved claims and a visible sponsorship disclosure.",stamp()))

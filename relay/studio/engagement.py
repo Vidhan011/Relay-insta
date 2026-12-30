@@ -48,11 +48,7 @@ def comment_issue(c, account):
     if account["environment"] == "simulation":
         return ""
     conn = _connection(c, account)
-    if not conn or not conn["token"]:
-        return "Connect the account under Integrations."
-    if conn.get("login_method")=="unified" and os.getenv("RELAY_META_OAUTH")=="1":
-        return "Cross-account comments are unavailable with Meta business login."
-    if meta.legacy(conn):
+    if not meta.browser(conn):
         return meta.LEGACY_MESSAGE
     return ""
 
@@ -86,7 +82,7 @@ def sync_posts(account_id):
                                          ORDER BY jobs.updated DESC LIMIT 20""", (account_id,))]
         else:
             if not conn or not conn["token"]:
-                raise Rejected("Connect the account under Integrations.")
+                raise Rejected("Verify this profile in Accounts.")
             media = None
     if media is None:
         media = meta.list_media(account, conn)
@@ -300,7 +296,7 @@ def write_comment(c, post_id, data):
 
 
 def comment_by_link(account_id, url, data):
-    """Resolve a public post by link (instagrapi) and queue a person-written comment as this account."""
+    """Resolve a public post by link and queue a person-written comment as this account."""
     if not POST_URL.match((url or "").strip()):
         raise Rejected("Paste an Instagram post link like https://www.instagram.com/<user>/p/<code>/", 400)
     url = (url or "").strip()

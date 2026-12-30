@@ -1,4 +1,4 @@
-"""Content Studio, Claude adapter, pasted tokens and token refresh.
+"""Content Studio and Claude adapter.
 
 Claude and Meta are mocked; nothing leaves the machine.
 """
@@ -15,7 +15,7 @@ from cryptography.fernet import Fernet
 from PIL import Image
 
 from relay import app as server, db as store, media, meta, worker
-from relay.studio import claude, content, tokens
+from relay.studio import claude, content
 
 REAL_ASK_JSON = claude.ask_json  # saved before setUp patches it
 HEADERS = {"X-Relay-Action": "1"}
@@ -78,7 +78,7 @@ class StudioTests(unittest.TestCase):
             patch.dict(os.environ, {"RELAY_ACCESS_PASSWORD": "test-pw", "RELAY_SESSION_KEY": "s" * 32,
                                     "RELAY_SECURE_COOKIE": "1", "RELAY_REQUIRE_AUTH": "",
                                     "ANTHROPIC_API_KEY": "", "ANTHROPIC_AUTH_TOKEN": "",
-                                    "RELAY_CLAUDE_ENABLED": "1", "META_LIVE_ENABLED": "", "META_LOGIN_METHOD": "instagram",
+                                    "RELAY_CLAUDE_ENABLED": "1", "META_LIVE_ENABLED": "", "BROWSERLESS_TOKEN": "", "RELAY_SEED_DEMO": "1",
                                     "META_TOKEN_KEY": self.key}),
             patch.object(claude, "ask_json", side_effect=fake_claude),
         ]
@@ -228,125 +228,6 @@ class StudioTests(unittest.TestCase):
         worker.tick()
         self.assertEqual(self.get(f"/campaigns/{cid}")["jobs"][0]["state"], "Verified")
         self.assertEqual(self.get(f"/studio/drafts/{draft['id']}")["campaign_state"], "Completed")
-
-    def test_password_connect_links_profile_and_publishes_with_ai_label(self):
-        self.import_profiles()
-        settings={"uuids":{"phone_id":"p","uuid":"u"},"cookies":{"sessionid":"sess"}}
-
-        class FakeClient:
-            def __init__(self):
-                self._settings=dict(settings)
-                self.user_id="178400"
-            def login(self, username, password, verification_code=""):
-                if password != "hunter2":
-                    raise RuntimeError("bad password")
-            def get_settings(self):
-                return self._settings
-            def set_settings(self, value):
-                self._settings=dict(value)
-            def user_info(self, pk):
-                return type("Info", (), {"follower_count": 900})()
-
-        with patch("instagrapi.Client", FakeClient):
-            self.post("/integrations/instagram/password", {"username": "ironpath_fit", "password": "wrong"}, 409)
-            account = self.post("/integrations/instagram/password", {"username": "ironpath_fit", "password": "hunter2"}, 201)["account"]
-        self.assertEqual((account["handle"], account["status"]), ("ironpath_fit", "Ready"))
-        self.assertEqual(self.profile("ironpath_fit")["account_id"], account["id"])  # auto-linked by handle
-        with store.db() as c:
-            row = store.one(c, "SELECT * FROM connections WHERE account_id=?", (account["id"],))
-        self.assertNotIn(b"hunter2", row["token"])  # encrypted at rest
-        self.assertNotIn(b"sess", row["session"])
-        self.assertEqual(meta.credential(row), "hunter2")
-        self.assertNotIn("hunter2", self.client.get(API + "/integrations").get_data(as_text=True))
-
-        draft = self.draft_for("ironpath_fit")
-        asset_id = self.creative(draft["id"], alt_text="Barbell at dawn").json["asset_id"]
-        self.post(f"/assets/{asset_id}/approve")
-        cid = self.post(f"/studio/drafts/{draft['id']}/campaign", {"confirm": True}, 201)["campaign_id"]
-        with patch.dict(os.environ, {"META_LIVE_ENABLED": "1"}):
-            self.post(f"/campaigns/{cid}/generate-plan")
-            worker.tick()
-            self.assertEqual(self.get(f"/campaigns/{cid}")["run"]["output"]["blockers"], [])
-            self.post(f"/campaigns/{cid}/request-approval")
-            self.post(f"/campaigns/{cid}/approve")
-            self.post(f"/campaigns/{cid}/start", {"confirm": "PUBLISH LIVE"})
-            with store.db(True) as c:
-                c.execute("UPDATE jobs SET due=? WHERE campaign_id=?", (store.stamp(-3), cid))
-            with patch.object(meta, "client", lambda account, connection: FakeClient()), \
-                 patch.object(meta, "create_media", return_value="666") as create, \
-                 patch.object(meta, "verify", return_value={}):
-                worker.tick()
-        kwargs = create.call_args.kwargs
-        self.assertEqual((kwargs["alt_text"], kwargs["ai_generated"]), ("Barbell at dawn", True))
-        self.assertEqual(create.call_args.args[0]["external_id"], "178400")
-        job = self.get(f"/campaigns/{cid}")["jobs"][0]
-        self.assertEqual((job["state"], job["external_id"]), ("Verified", "666"))
-
-    def test_create_media_sends_alt_text_and_ai_label(self):
-        class FakeClient:
-            def __init__(self):
-                self.user_id = "178400"
-                self.calls = []
-            def login(self, *a, **kw):
-                pass
-            def get_settings(self):
-                return {}
-            def set_settings(self, value):
-                pass
-            def photo_upload(self, path, caption, extra_data=None):
-                self.calls.append({"path": path, "caption": caption, "extra_data": extra_data})
-                return type("M", (), {"id": "123_456", "pk": 12345})()
-        client = FakeClient()
-        connection = {"token": meta.cipher().encrypt(b"pw"), "session": None, "account_id": "ig-1"}
-        account = {"id": "ig-1", "handle": "ironpath_fit", "external_id": "178400", "environment": "live"}
-        with patch.object(meta, "client", return_value=client):
-            media_id = meta.create_media(account, connection, "/tmp/x.jpg", "hello", alt_text="alt text", ai_generated=True)
-        self.assertEqual(media_id, "123_456")
-        call = client.calls[0]
-        self.assertEqual(call["extra_data"]["custom_accessibility_caption"], "alt text")
-        self.assertEqual(call["extra_data"]["text_post_app_badge"], 1)
-        with patch.object(meta, "client", return_value=client):
-            meta.create_media(account, connection, "/tmp/x.jpg", "hello")
-        self.assertIsNone(client.calls[1]["extra_data"])
-
-        # ------------------------------------------------------------ session reuse
-
-    def test_refresh_due_is_a_noop(self):
-        self.assertEqual(tokens.refresh_due(), 0)
-
-    def test_stored_session_is_reused_and_rotated_settings_are_saved(self):
-        rotated = {"uuids": {"phone_id": "new"}, "cookies": {"sessionid": "rotated"}}
-
-        class FakeClient:
-            def __init__(self):
-                self.user_id = "99"
-                self._settings = {}
-            def login(self, username, password, verification_code=""):
-                return None
-            def get_settings(self):
-                return dict(rotated)
-            def set_settings(self, value):
-                self._settings = dict(value)
-
-        with store.db(True) as c:
-            c.execute("""INSERT INTO accounts(id,environment,handle,name,market,category,language,followers,reach,fee,status,kind,external_id)
-                         VALUES ('ig-1','live','acct','acct','x','x','x',0,0,0,'Ready','Professional','99')""")
-            c.execute("INSERT INTO connections(account_id,token,scopes,expires,login_method) VALUES (?,?,?,?,?)",
-                      ("ig-1", meta.cipher().encrypt(b"oldtoken"), '["instagram"]', "9999-12-31T23:59:59+00:00", "instagram"))
-            account = store.one(c, "SELECT * FROM accounts WHERE id='ig-1'")
-            connection = store.one(c, "SELECT * FROM connections WHERE account_id='ig-1'")
-        client = FakeClient()
-        with patch.object(meta, "Client", FakeClient, create=True):
-            pass
-        with patch("instagrapi.Client", FakeClient):
-            loaded = meta.client(account, connection)
-        self.assertEqual(loaded.user_id, "99")
-        with store.db() as c:
-            saved = store.one(c, "SELECT * FROM connections WHERE account_id='ig-1'")
-        self.assertEqual(meta._stored_settings(saved)["cookies"]["sessionid"], "rotated")
-        self.assertEqual(meta.credential(saved), "oldtoken")
-
-        # -------------------------------------------------------------- adapter
 
     def test_claude_adapter_uses_structured_output_fallbacks_and_handles_refusal(self):
         reply = NS(stop_reason="end_turn", content=[NS(type="thinking"), NS(type="text", text='{"summary": "ok"}')])

@@ -22,7 +22,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-SCRUBBED_PREFIXES = ("META_", "IG_", "ANTHROPIC_", "RELAY_", "BROWSERSTACK_", "INSTAGRAM_")
+SCRUBBED_PREFIXES = ("BROWSERLESS_", "META_", "IG_", "ANTHROPIC_", "RELAY_", "BROWSERSTACK_", "INSTAGRAM_")
 
 
 def free_port() -> int:

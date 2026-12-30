@@ -1,4 +1,3 @@
-import RemoteBrowser, {Browserless} from './remote-browser.jsx';
 import React,{useEffect,useState} from 'react';
 import { Activity, ArrowRight, ArrowUpRight, AudioLines, Boxes, CircleStop, Download, FlaskConical, GitFork, Globe, Instagram, Pause, Play, Plus, Radio, ShieldCheck, TriangleAlert, Zap } from 'lucide-react';
 import { API, api, Badge, BrandIcon, Button, compact, DataTable, date, Definition, Drawer, Empty, Field, go, LinkButton, Load, Modal, money, number, PageHead, Pager, Panel, relative, SearchBox, Tabs, url, useData } from './common.jsx';
@@ -22,18 +21,21 @@ export function Analytics({env,refresh}){
 
 export function Execution({env,refresh,invalidate,toast,onJob}){
   const jobs=useData(url('/jobs',env),refresh,1400),events=useData(url('/execution/events',env),refresh,1400), overview=useData(url('/analytics/overview',env),refresh,2100).data;
-  const [query,setQuery]=useState(''),[status,setStatus]=useState(''),[page,setPage]=useState(1),[tab,setTab]=useState('Jobs'),[fault,setFault]=useState('transient');
-  const items=(jobs.data||[]).filter(j=>(!status||j.state===status)&&[j.handle,j.id,j.campaign,j.asset,j.error].join(' ').toLowerCase().includes(query.toLowerCase()));
+  const [query,setQuery]=useState(''),[status,setStatus]=useState(''),[page,setPage]=useState(1),[tab,setTab]=useState('Upcoming'),[fault,setFault]=useState('transient');
+  const queued=['Scheduled','Queued','Processing','Retry scheduled'];
+  const states=tab==='Event log'?['info','success','warning']:tab==='Upcoming'?queued:['Scheduled','Queued','Processing','Verified','Retry scheduled','Failed','Blocked','Cancelled','Unknown outcome'];
+  const items=(jobs.data||[]).filter(j=>(tab!=='Upcoming'||queued.includes(j.state))&&(!status||j.state===status)&&[j.handle,j.id,j.campaign,j.asset,j.error].join(' ').toLowerCase().includes(query.toLowerCase()));
+  if(tab==='Upcoming')items.sort((a,b)=>Date.parse(a.due)-Date.parse(b.due));
   const filtered=(events.data||[]).filter(e=>(!status||e.severity===status)&&[e.message,e.kind,e.campaign,e.severity].join(' ').toLowerCase().includes(query.toLowerCase()));
   return <>
-    <PageHead title="Execution monitor" description="Inspect job status, provider responses and publishing attempts." actions={<><Badge tone={overview?.worker_online?'green':'amber'}>{overview?.worker_online?'Worker online':'Worker offline'}</Badge><LinkButton icon={Download} href={API+url('/execution/export',env)}>Export logs</LinkButton></>}/>
+    <PageHead title="Schedule" description="Review upcoming posts in order of publication, inspect attempts and check delivery history." actions={<><Badge tone={overview?.worker_online?'green':'amber'}>{overview?.worker_online?'Worker online':'Worker offline'}</Badge><LinkButton icon={Download} href={API+url('/execution/export',env)}>Export logs</LinkButton></>}/>
     {env==='simulation'&&<div className="notice execution-notice"><FlaskConical size={16}/><span>Simulation controls</span><div className="push inline"><select aria-label="Simulation failure scenario" value={fault} onChange={e=>setFault(e.target.value)}><option value="transient">Transient error</option><option value="expired">Expired authorisation</option><option value="format">Unavailable format</option><option value="timeout">Timeout after acceptance</option></select><Button onClick={async()=>{try{await api('/simulation/failures','POST',{count:1,scenario:fault});invalidate();toast('The failure scenario is armed for the next simulation job.');}catch(err){toast(err.message,true);}}}>{fault==='transient'?'Inject transient failure':'Inject failure'}</Button><Button onClick={async()=>{try{const r=await api('/simulation/advance','POST');invalidate();toast(r.advanced+' publications moved into the queue.');}catch(err){toast(err.message,true);}}}>Advance schedule</Button></div></div>}
-    <div className="mini-stats">{(tab==='Jobs'?['Scheduled','Queued','Retry scheduled','Verified','Failed','Blocked']:['info','success','warning']).map(k=><button key={k} className={'panel mini-stat '+(status===k?'current':'')} onClick={()=>{setStatus(status===k?'':k);setPage(1);}}><span>{k}</span><strong>{tab==='Jobs'?(overview?.jobs?.[k]||0):(events.data||[]).filter(e=>e.severity===k).length}</strong></button>)}</div>
-    <Tabs values={['Jobs','Event log']} value={tab} onChange={v=>{setTab(v);setStatus('');setPage(1);}}/>
+    <div className="mini-stats">{states.map(k=><button key={k} className={'panel mini-stat '+(status===k?'current':'')} onClick={()=>{setStatus(status===k?'':k);setPage(1);}}><span>{k}</span><strong>{tab!=='Event log'?(overview?.jobs?.[k]||0):(events.data||[]).filter(e=>e.severity===k).length}</strong></button>)}</div>
+    <Tabs values={['Upcoming','All jobs','Event log']} value={tab} onChange={v=>{setTab(v);setStatus('');setPage(1);}}/>
     <Panel>
-      <div className="toolbar"><SearchBox placeholder={tab==='Jobs'?'Search jobs…':'Search execution events…'} value={query} onChange={v=>{setQuery(v);setPage(1);}}/><select aria-label="Execution status filter" value={status} onChange={e=>{setStatus(e.target.value);setPage(1);}}><option value="">{tab==='Jobs'?'All job states':'All severities'}</option>{(tab==='Jobs'?['Scheduled','Queued','Processing','Verified','Retry scheduled','Failed','Blocked','Cancelled','Unknown outcome']:['info','success','warning']).map(k=><option key={k}>{k}</option>)}</select></div>
-      {tab==='Jobs'?(jobs.data?<JobRows jobs={items.slice((page-1)*12,page*12)} onSelect={onJob}/>:<Load error={jobs.error}/>):(events.data?<EventList events={filtered.slice((page-1)*12,page*12)} limit={12} onSelect={e=>e.job_id?onJob(e.job_id):e.campaign_id&&go('/campaigns/'+e.campaign_id+'/Activity')}/>:<Load error={events.error}/>)}
-      <Pager page={page} setPage={setPage} total={tab==='Jobs'?items.length:filtered.length}/>
+      <div className="toolbar"><SearchBox placeholder={tab!=='Event log'?'Search jobs…':'Search execution events…'} value={query} onChange={v=>{setQuery(v);setPage(1);}}/><select aria-label="Execution status filter" value={status} onChange={e=>{setStatus(e.target.value);setPage(1);}}><option value="">{tab!=='Event log'?'All job states':'All severities'}</option>{states.map(k=><option key={k}>{k}</option>)}</select></div>
+      {tab!=='Event log'?(jobs.data?<JobRows jobs={items.slice((page-1)*12,page*12)} onSelect={onJob}/>:<Load error={jobs.error}/>):(events.data?<EventList events={filtered.slice((page-1)*12,page*12)} limit={12} onSelect={e=>e.job_id?onJob(e.job_id):e.campaign_id&&go('/campaigns/'+e.campaign_id+'/Activity')}/>:<Load error={events.error}/>)}
+      <Pager page={page} setPage={setPage} total={tab!=='Event log'?items.length:filtered.length}/>
     </Panel>
   </>;
 }
@@ -68,36 +70,19 @@ export function JobInspector({id,close,refresh,invalidate,toast}){
   </>}</Drawer>;
 }
 
-export function Intelligence({env,refresh,mode}){
+export function Intelligence({env,refresh}){
   const {data,error}=useData(url('/agent-runs',env),refresh,2100);
   const [selected,setSelected]=useState('');
   const chosen=selected||data?.[0]?.id;
   const run=useData(chosen?'/agent-runs/'+chosen:null,refresh,1300).data;
-  const subtitle=mode==='agents'?'Inspect specialist outputs and validation results.':'Review orchestration runs and the decisions behind each campaign plan.';
-  return <><PageHead title={mode==='agents'?'Agent activity':'Orchestrator'} description={subtitle} actions={<Badge dot={false} tone="blue">Stored decisions</Badge>}/>
+  const subtitle='Review campaign plans, decisions and validation results.';
+  return <><PageHead title={'Agent logs'} description={subtitle} actions={<Badge dot={false} tone="blue">Stored decisions</Badge>}/>
     {!data?<Load error={error}/>:!data.length?<Panel><Empty icon={GitFork} title="No orchestration runs" text="Generate a plan from a draft campaign."/></Panel>:
     <div className="split intelligence"><Panel title="Run history" subtitle={data.length+' orchestration runs'}><div className="run-history">{data.map(r=><button className={'item-button '+(r.id===chosen?'selected':'')} key={r.id} onClick={()=>setSelected(r.id)}><span><strong>{r.campaign}</strong><small>{r.id} · v{r.version} · {relative(r.created)}</small></span><Badge>{r.status}</Badge></button>)}</div></Panel>
-      <Panel title={mode==='agents'?'Specialist decisions':'Workflow decisions'} subtitle={run?run.id:'Loading run…'} action={run&&<button className="text-button" onClick={()=>go('/campaigns/'+run.campaign_id+'/Strategy')}>Campaign <ArrowUpRight size={14}/></button>}>
-        {run&&mode!=='agents'&&<div className="panel-body"><PlanSummary run={run} currency={run.input?.currency||'INR'}/></div>}
+      <Panel title={'Planning decisions'} subtitle={run?run.id:'Loading run…'} action={run&&<button className="text-button" onClick={()=>go('/campaigns/'+run.campaign_id+'/Strategy')}>Campaign <ArrowUpRight size={14}/></button>}>
+        {run&&<div className="panel-body"><PlanSummary run={run} currency={run.input?.currency||'INR'}/></div>}
         <AgentSteps run={run}/>
       </Panel></div>}
-  </>;
-}
-export function Audience({env,refresh,onAccount}){
-  const {data,error}=useData(url('/accounts',env),refresh);
-  const [sel,setSel]=useState('');
-  if(!data)return <Load error={error}/>;
-  const markets={};
-  for(const a of data)(markets[a.market]||=[]).push(a);
-  const sorted=Object.entries(markets).sort((a,b)=>b[1].length-a[1].length||a[0].localeCompare(b[0]));
-  const selected=sel||sorted[0]?.[0];
-  const list=markets[selected]||[];
-  return <><PageHead title="Audience intelligence" description="Inspect observed creator markets and language coverage."/>
-    <div className="notice section-gap"><Globe size={17}/> {env==='simulation'?'This workspace uses fictional creator profiles.':''} Market affinity guides organic creator selection. Geographic coverage remains an estimate.</div>
-    <div className="split">
-      <Panel title="Primary markets" subtitle="Accounts by declared market"><div className="panel-body rank-list">{sorted.map(([k,v])=><button key={k} onClick={()=>setSel(k)} className={selected===k?'selected':''}><span>{k}</span><div><i style={{width:100*v.length/(sorted[0]?.[1].length||1)+'%'}}/></div><b>{v.length}</b></button>)}{!sorted.length&&<Empty title="No markets available"/>}</div></Panel>
-      <Panel title={selected||'Creator coverage'} subtitle={list.length+' accounts'}>{list.length?<DataTable columns={['Creator','Language','Followers']}>{[...list].sort((a,b)=>b.followers-a.followers).map(a=><tr key={a.id}><td><button className="text-link" onClick={()=>onAccount(a.id)}>{a.name}</button></td><td>{a.language}</td><td className="mono">{number(a.followers)}</td></tr>)}</DataTable>:<Empty title="No creator profiles"/>}</Panel>
-    </div>
   </>;
 }
 export function BrandDirectory({refresh,invalidate,toast}){
@@ -117,77 +102,24 @@ export function Approvals({env,refresh,invalidate,toast}){
     <Panel>{!data?<Load error={error}/>:filtered.length?<DataTable columns={['Campaign','Request','Requested','Status','Actions']}>{filtered.map(a=><tr key={a.id}><td><a href={'#/campaigns/'+a.campaign_id+'/Strategy'}>{a.campaign}</a></td><td className="mono">{a.id}</td><td>{date(a.created)}</td><td><Badge>{a.status}</Badge></td><td><button className="text-button" onClick={()=>go('/campaigns/'+a.campaign_id+'/Strategy')}>Review plan <ArrowRight size={15}/></button></td></tr>)}</DataTable>:<Empty icon={ShieldCheck} title="No approval requests" text="New campaign approval requests will appear here."/>}</Panel>
   </>;
 }
-export function Memory({env,refresh}){
-  const brands=useData('/brands',refresh).data||[];
-  const runs=useData(url('/agent-runs',env),refresh).data||[];
-  return <><PageHead title="Knowledge & memory" description="Browse approved brand guidance and historical planning decisions."/>
-    <div className="split"><Panel title="Brand guidelines">{brands.map(b=><details className="knowledge-item" key={b.id}><summary>{b.name}</summary><p>{b.guidelines||'No guidelines stored.'}</p></details>)}</Panel>
-      <Panel title="Campaign plan history">{runs.length?<div className="run-history">{runs.map(r=><button className="item-button" key={r.id} onClick={()=>go('/campaigns/'+r.campaign_id+'/Strategy')}><span><strong>{r.campaign}</strong><small>Version {r.version} · {date(r.created)}</small></span><Badge>{r.status}</Badge></button>)}</div>:<Empty icon={Boxes} title="No historical plans"/>}</Panel></div>
-  </>;
-}
-function ConnectBrowser({toast,onDone}){
-  const [token,setToken]=useState(null),[state,setState]=useState(null);
-  useEffect(()=>{
-    if(!token)return;
-    let alive=true;
-    const tick=async()=>{
-      try{const r=await api('/integrations/instagram/browser/'+token);if(!alive)return;setState(r);
-        if(r.state==='connected'){toast('@'+r.handle+' connected through the browser.');setToken(null);onDone&&onDone();}
-        else if(r.state==='failed'||r.state==='cancelled'){toast(r.error||'Browser sign-in stopped.',true);setToken(null);}
-      }catch(err){if(alive){toast(err.message,true);setToken(null);}}
-    };
-    const id=setInterval(tick,2000);tick();
-    return()=>{alive=false;clearInterval(id);};
-  },[token]);
-  async function start(){
-    try{const r=await api('/integrations/instagram/browser','POST',{});setState({state:'waiting'});setToken(r.token);}catch(err){toast(err.message,true);}
-  }
-  return <div className="stack">
-    <p className="muted">Recommended. RELAY opens a Chromium window on the computer running RELAY. Sign in there yourself, including any two-factor code or security check. RELAY keeps that browser profile for the account and never sees your password.</p>
-    {token?<div className="notice">{state?.signed_in?'Signed in. Confirming which account it is… The window closes by itself when RELAY is done.':'Waiting for you to finish signing in to Instagram in the Chromium window. Leave it open afterwards; RELAY closes it when the account is saved.'}</div>
-      :<Button onClick={start}>Sign in with browser</Button>}
-  </div>;
-}
-function ConnectPassword({toast,onDone}){
-  const [username,setUsername]=useState(''),[password,setPassword]=useState(''),[twoFA,setTwoFA]=useState(''),[busy,setBusy]=useState(false);
-  return <form className="form-grid" onSubmit={async e=>{e.preventDefault();setBusy(true);try{const r=await api('/integrations/instagram/password','POST',{username,password,verification_code:twoFA});setUsername('');setPassword('');setTwoFA('');toast('@'+r.account.handle+' connected.');onDone&&onDone();}catch(err){toast(err.message,true);}finally{setBusy(false);}}}>
-    <Field label="Instagram username" help="The account you want RELAY to post and comment from."><input autoComplete="off" autoCapitalize="none" spellCheck={false} value={username} onChange={e=>setUsername(e.target.value)} placeholder="account"/></Field>
-    <Field label="Instagram password" help="Encrypted at rest; never returned by the API. Leave the field filled if you already logged in on this device."><input type="password" autoComplete="off" spellCheck={false} value={password} onChange={e=>setPassword(e.target.value)} placeholder="••••••••••"/></Field>
-    <Field label="Two-factor code (if asked)" help="Leave blank unless Instagram asks for a 6-digit authenticator or SMS code."><input inputMode="numeric" autoComplete="one-time-code" spellCheck={false} value={twoFA} onChange={e=>setTwoFA(e.target.value.replace(/\D/g,'').slice(0,8))} placeholder="123456"/></Field>
-    <Button type="submit" disabled={busy||!username.trim()||!password}>Connect account</Button>
-  </form>;
-}
-
-export function Integrations({refresh,invalidate,toast}){
-  const {data,error}=useData('/integrations',refresh,5000);
-  const ig=data?.instagram;
-  const {data:ops}=useData('/operations/status',refresh,30000);
-  return <><PageHead title="Integrations" description="Manage authorised platform connections and planning providers."/>
-    {!ig?<Load error={error}/>:<div className="split">
-      <Panel title="Instagram" subtitle={ig.oauth?'Meta business login':'Signed-in browser, or the private API via instagrapi'} action={<span className="event-icon"><Instagram size={18}/></span>}><div className="panel-body stack">
-        <Definition entries={[['Encryption key',ig.configured?'Configured':'Configuration required'],['Live publishing',ig.live_enabled?'Enabled':'Disabled'],['Connected accounts',ig.connections.length],['Pilot format','JPEG feed image']]}/>
-        {ig.oauth?(ig.configured?<><a className="button primary" href="/api/v1/integrations/instagram/authorize">Connect with Meta</a><p className="muted">Choose the professional Instagram accounts to share. Reconnecting restores access to their campaign history. Only approved JPEG feed posts are supported through Meta.</p></>:<p>Meta login is awaiting app configuration.</p>):ig.configured?<>{!ig.browserless&&<ConnectBrowser toast={toast} onDone={()=>invalidate()}/>}<details className="knowledge-item"><summary>Use username and password instead (instagrapi)</summary><ConnectPassword toast={toast} onDone={()=>invalidate()}/></details></>:<div className="notice">Set META_TOKEN_KEY (a Fernet key) in the server’s local .env file, then restart RELAY.</div>}
-        {!ig.oauth&&ig.connections.length>0&&<p className="muted">Browser accounts act through their saved browser session: Claude carries out each approved comment, reply or post on screen, and RELAY checks the result on Instagram. Password accounts use instagrapi. Automating Instagram is against its Terms of Service; keep volume low.</p>}
-        {ig.connections.map(c=><div className="item-button connection" key={c.id}><span><strong>@{c.handle}</strong>
-          <small>{(c.login_method==='browser'?'Browser sign-in':c.login_method==='instagram'?'Password (instagrapi)':ig.oauth?'Meta business login':'Old Meta login')+(c.voice_profile?' · voice profile @'+c.voice_profile:'')}</small>
-          {c.refresh_error&&<small className="error-text">{c.refresh_error}</small>}</span>
-          <span className="inline"><Button onClick={async()=>{try{const r=await api('/integrations/instagram/test','POST',{account_id:c.id});toast('Connection verified for @'+r.username+'.');}catch(err){toast(err.message,true);}}}>Test connection</Button></span></div>)}</div>
-      </Panel>
-      {ig.browserless?<Browserless refresh={invalidate}/>:ig.embedded&&<RemoteBrowser refresh={invalidate}/>}
-      {ig.oauth&&ops&&<Panel title="Cloud operations"><Definition entries={[[ 'Worker', ops.worker_online?'Online':'Heartbeat overdue'],['Last heartbeat',ops.heartbeat||'Waiting'],['Latest database snapshot',ops.last_snapshot||'Pending'],['Unverified posts',ops.unverified]]}/></Panel>}
-      <Panel title="Claude" subtitle="Content Studio drafts and plan advice" action={<span className="event-icon"><Zap size={18}/></span>}><div className="panel-body stack"><Definition entries={[[ 'Planner','Deterministic'],['Model',data.model||'Not configured (set ANTHROPIC_API_KEY)'],['Instagram actions','Browser accounts: computer use, verified after'],['Approval authority','Workspace operator']]}/><p className="muted">Claude drafts narrative arcs and posts in Content Studio, adds advice to saved plans, and carries out approved comments, replies and posts for browser-connected accounts. The deterministic planner runs without it, and every draft needs a person's approval before it can publish.</p></div></Panel>
-    </div>}
-  </>;
-}
-export function Settings({env,setEnv,theme,setTheme,refresh,invalidate,toast}){
+export function Settings({tab,env,setEnv,theme,setTheme,refresh,invalidate,toast}){
   const {data,error}=useData('/simulation/status',refresh,2800);
+  const ops=useData('/operations/status',refresh,10000).data;
+  if(tab==='logs')return <Intelligence {...{env,refresh}}/>;
+  if(tab==='brands')return <BrandDirectory {...{refresh,invalidate,toast}}/>;
+  return <Preferences {...{env,setEnv,theme,setTheme,invalidate,toast,data,error,ops}}/>;
+}
+function Preferences({env,setEnv,theme,setTheme,invalidate,toast,data,error,ops}){
   const [reset,setReset]=useState(false),[confirmation,setConfirmation]=useState('');
   async function toggle(key,enabled){
     try{await api('/settings/'+key,'POST',{enabled});invalidate();toast('Publishing settings updated.');}catch(err){toast(err.message,true);}
   }
   return <><PageHead title="Settings" description="Configure workspace preferences and publishing controls."/>
+    <Panel title="Services" action={<div className="inline"><Button onClick={()=>go('/settings/brands')}>Brands</Button><Button onClick={()=>go('/settings/logs')}>Agent logs</Button></div>}>
+      {ops&&<Definition entries={[['Browserless token',ops.browserless?'Configured':'Missing'],['Claude',ops.model||'Unavailable'],['Worker',ops.worker_online?'Online':'Offline'],['Live publishing',ops.live_publishing?'Enabled':'Disabled'],['Last snapshot',ops.last_snapshot||'None'],['Unverified posts',ops.unverified]]}/>}
+    </Panel>
     <div className="split"><Panel title="Workspace preferences"><div className="panel-body stack"><Definition entries={[[ 'Workspace','Relay Studio'],['Role','Workspace operator'],['Local time','Asia/Kolkata (IST)']]}/>
-      <Field label="Reporting environment"><select value={env} onChange={e=>setEnv(e.target.value)}><option value="simulation">Simulation</option><option value="live">Live Instagram</option></select></Field>
+      <Field label="Workspace environment"><select value={env} onChange={e=>setEnv(e.target.value)}><option value="simulation">Sandbox</option><option value="live">Live Instagram</option></select></Field>
       <Field label="Appearance"><select value={theme} onChange={e=>setTheme(e.target.value)}><option value="dark">Dark</option><option value="light">Light</option></select></Field></div></Panel>
       <Panel title="Publishing control" subtitle="Applies to the publishing worker">{data?<div className="panel-body stack">
         <div className="item-button connection"><span><strong>Worker queue</strong><small>{data.paused?'Paused':'Accepting due jobs'}</small></span><Button icon={data.paused?Play:Pause} onClick={()=>toggle('worker_paused',!data.paused)}>{data.paused?'Resume worker':'Pause worker'}</Button></div>

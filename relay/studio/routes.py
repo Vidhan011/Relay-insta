@@ -1,4 +1,4 @@
-"""HTTP API for Content Studio and instagrapi Instagram connections.
+"""HTTP API for Content Studio and engagement.
 
 relay.app calls register() with its Flask app and request helpers (works under python -m relay.app too).
 """
@@ -6,7 +6,7 @@ from flask import jsonify, request
 
 from ..db import db, one, rows, stamp
 from ..workflow import Rejected
-from . import claude, content, engagement, tokens
+from . import claude, content, engagement
 
 
 
@@ -26,6 +26,31 @@ def register(app, API, body, short, campaign_input):
         with db() as c:
             return jsonify(content.profile_list(c))
 
+
+    @app.post(API + "/studio/voice")
+    def save_voice():
+        data = body()
+        aid = short(data, "account_id", 100, required=True)
+        with db(True) as c:
+            account = one(c, """SELECT * FROM accounts WHERE id=? AND environment='live'
+                                AND status='Ready'""", (aid,))
+            if not account:
+                raise Rejected("Verify this account first.")
+            voice = one(c, "SELECT * FROM voice_profiles WHERE account_id=? OR handle=? COLLATE NOCASE ORDER BY account_id=? DESC LIMIT 1",
+                        (aid, account["handle"], aid))
+            if voice and voice["account_id"] not in (None, aid):
+                raise Rejected("This voice is linked to another account. Check Content Studio.")
+            fields = [short(data, k, n, required=True) for k,n in (("niche",200),("audience",600),("voice",1500))]
+            if voice:
+                c.execute("UPDATE voice_profiles SET niche=?, audience=?, voice=?, account_id=?, updated=? WHERE id=?",
+                          (*fields, aid, stamp(), voice["id"]))
+            else:
+                from ..db import uid
+                c.execute("""INSERT INTO voice_profiles(id,handle,account_id,display_name,bio,niche,voice,audience,
+                             content_types,hashtag_groups,keywords,ai_label,disclosure,created,updated)
+                             VALUES (?,?,?,?,'',?,?,?,'["photo"]','{}','[]',1,'',?,?)""",
+                          (uid("voice"),account["handle"],aid,account["name"],fields[0],fields[2],fields[1],stamp(),stamp()))
+        return {"ok": True}
 
     @app.post(API + "/studio/profiles/import")
     def studio_import():
@@ -105,11 +130,6 @@ def register(app, API, body, short, campaign_input):
             cp = content.create_campaign(c, did, data, campaign_input)
             return {"campaign_id": cp["id"], "environment": cp["environment"]}, 201
 
-
-    @app.post(API + "/integrations/instagram/verify")
-    def verify_connection_now():
-        aid = short(body(), "account_id", 100, required=True)
-        return {"expires": tokens.refresh_one(aid), "refreshed": stamp()}
 
     # ------------------------------------------------------------ engagement
 

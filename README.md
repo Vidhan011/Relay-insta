@@ -2,7 +2,9 @@
 
 RELAY is a local workspace for planning, approving and scheduling Instagram campaigns. Build a storyboard of posts and comments, review creative assets, and track delivery from the timeline. A Python worker runs scheduled jobs while the React console shows their progress.
 
-**Start in Simulation.** A fresh workspace includes 250 fictional accounts, five sample campaigns and their publishing history. You can try the full approval and scheduling workflow without Instagram credentials or an AI provider.
+**Using an existing Browserless token?** Open **Live → Accounts → Sync profiles**. Check that you recognise the saved profiles, then select **Verify** beside one. This opens a cloud browser and checks the Instagram account ID and handle. Only verified accounts can publish. **Verify all** checks each saved profile sequentially and consumes browser time. See the [account guide](docs/instagram.md).
+
+With no token, fresh installs open the Sandbox with fictional accounts and campaigns. Brands and media are shared across workspace views. Use a separate data directory for fully isolated tests.
 
 ## Start the app
 
@@ -37,7 +39,7 @@ The server applies database migrations and seeds the demo automatically. SQLite 
 
 ## Try the campaign workspace
 
-1. Leave the workspace in **Simulation** and open **Campaigns**. Open **Carrera India Launch** to explore an existing storyboard. Use **Find a post** to select a handle or filter for posts that need attention.
+1. Choose **Sandbox** and open **Campaigns**. Open **Carrera India Launch** to explore an existing storyboard. Use **Find a post** to select a handle or filter for posts that need attention.
 2. In **Timeline**, switch between upcoming work and history. Click an entry to inspect it or use the graph button on its right to locate the corresponding post or comment. Times are shown in IST.
 3. Return to **Campaigns** and choose **New campaign** to make an editorial workspace. Enter the brand and brief. For a commercial campaign, choose **Sponsored or advanced** to set the audience, accounts, creative pool and budget.
 4. In **Agents**, save instructions for each writer. Local templates work offline in simulation. On the **Storyboard**, choose **Run writers** to preview a proposed caption and optionally pass it to the comment writer. You can also choose **Add post** to write by hand.
@@ -55,9 +57,9 @@ Use [`.env.example`](.env.example) as a template for a private `.env` file. Rest
 
 ### Content Studio and engagement
 
-Set `ANTHROPIC_API_KEY` to enable Claude drafting and plan advice. Use `RELAY_CLAUDE_MODEL` to override the model. Open **More tools → Content studio** to draft a series of posts for an account you own. Each voice profile defines the persona, audience, hashtag groups and brand keywords.
+Set `ANTHROPIC_API_KEY` to enable Claude drafting and plan advice. Use `RELAY_CLAUDE_MODEL` to override the model. Open **Content Studio** to draft a series of posts for an account you own. Each voice profile defines the persona, audience, hashtag groups and brand keywords.
 
-1. Import an Insta-orchestrator `accounts.yaml` in Content Studio or run `python -m relay.studio.content accounts.yaml`. Profiles link to connected live accounts by handle. Use **Publishes as** to select a simulation account for a dry run.
+1. Open a verified account in Accounts. Enter its topic, audience and writing style and choose **Save voice**. Content Studio also accepts bulk voice imports from `accounts.yaml`. Use **Publishes as** to select a simulation account for a dry run.
 2. Select **Draft next post**. The worker asks Claude to plan the series and draft the next post. Open the draft when it appears in the table.
 3. Open a draft to edit the caption, hashtags and alt text, redraft with a note, or reject it. Copy the image brief, produce the image, upload the JPEG and confirm you own it. This creates an owned, unpaid-editorial **creative** with the caption, hashtags and disclosure line combined, and Instagram's AI label on by default.
 4. Approve the creative and select **Create editorial campaign**. Confirm that the content is unpaid and the account is yours. Generate the plan, review it and approve it before scheduling.
@@ -66,12 +68,7 @@ In **Engagement**, review comment threads, draft replies or comment on a post by
 
 ### Live Instagram publishing
 
-Live publishing is off by default. Before connecting an account, follow the [Instagram setup guide](docs/instagram.md) and set `RELAY_ACCESS_PASSWORD`, a stable `RELAY_SESSION_KEY` of at least 32 characters, `RELAY_SECURE_COOKIE=1` and a Fernet key in `META_TOKEN_KEY`.
-
-| Connection in **Integrations** | Supported posts | Setup |
-| --- | --- | --- |
-| Browser sign-in | JPEG photos and MP4 reels | Set `BROWSERLESS_TOKEN` and `META_TOKEN_KEY`, then open Integrations → Remote browser. Browser writes use Claude and send screenshots of the signed-in page to the provider. |
-| Username and password | JPEG photos | RELAY uses the unofficial instagrapi client and encrypts credentials and session state at rest. Instagram may challenge or restrict the account. |
+See the [account guide](docs/instagram.md). Set the workspace credentials, `META_TOKEN_KEY` and `BROWSERLESS_TOKEN` in your private environment. Browserless stores logins. Relay checks identity at verification and the Instagram user ID at each browser launch. Browser writes use Claude and send screenshots of the signed-in page to the provider. Live campaigns support JPEG photos and MP4 reels. The Content Studio draft attachment is JPEG only.
 
 Enable `META_LIVE_ENABLED=1` only when ready for live sends. Starting a live campaign requires approval and the confirmation text `PUBLISH LIVE`. **Settings → Publishing control → Stop publishing** blocks new dispatches. Requests already sent to Instagram may still complete. Check the account before retrying a job marked **Unknown outcome**.
 
@@ -90,7 +87,7 @@ The observer takes a snapshot immediately and then hourly for 24 hours. It write
 Use Node.js 20.19 or later to rebuild the console after frontend changes. Run the following from the repository root with the Python environment active.
 
 ```sh
-python -m unittest discover -s tests -v
+PYTHON_DOTENV_DISABLED=1 python -m unittest discover -s tests -v
 npm --prefix web ci
 npm --prefix web run build
 ```
@@ -100,15 +97,3 @@ Browser tests run against isolated simulation workspaces. See the [end-to-end te
 The OpenAPI operation catalog is served at [OpenAPI JSON](http://127.0.0.1:8765/api/v1/openapi.json). Dates entered without a timezone use Asia/Kolkata. Monetary API inputs use integer minor units. Cookie-authenticated writes require the `X-Relay-Action: 1` header.
 
 See [Architecture and delivery notes](docs/architecture.md) for verified behavior, limitations and the production checklist.
-
-## Runtime browser
-
-Relay defaults to Browserless Cloud. Set `BROWSERLESS_TOKEN` and a stable Fernet `META_TOKEN_KEY` in the server environment or local `.env`. Remove any previous backend override or set `RELAY_BROWSER_BACKEND=browserless`. Restart the server and worker. Keep both keys private.
-
-Open Integrations → Remote browser → Test controls to check typing and clicks. Close it, then choose Open browser and complete Instagram sign-in and 2FA. Wait for confirmation and use Test connection to verify a fresh browser can reuse the login. Existing local profiles need a new sign-in.
-
-Browserless hosts the browser and handles login input. Relay saves only encrypted Instagram cookies under the account profile and restores them in a fresh browser for later jobs. Treat live viewer links as credentials. One interactive viewer runs at a time. The free-tier configuration allows 90 seconds for interaction and 120 seconds per browser, including navigation and verification. Longer AI jobs may time out. Check Instagram before retrying any uncertain publish.
-
-Alternatively, import already signed-in profiles with the Browserless CLI, named after the account's handle, and Relay reuses them as cloud profiles — see [docs/instagram.md](docs/instagram.md).
-
-For local Chromium only, set `RELAY_BROWSER_BACKEND=chromium` and install Chromium with `python -m playwright install chromium` outside Docker. The console E2E suite uses its own Playwright browsers.

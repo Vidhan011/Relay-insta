@@ -1,6 +1,6 @@
 import React,{useCallback,useEffect,useRef,useState} from 'react';
 import {createRoot} from 'react-dom/client';
-import { Bell, Blocks, Check, ChevronDown, ChevronRight, CircleAlert, Ellipsis, FlaskConical, Images, Layers3, Menu, MessagesSquare, Moon, PanelLeftClose, PanelLeftOpen, Plus, Search, Settings as SettingsIcon, Sun, Workflow, X } from 'lucide-react';
+import { Bell, Check, ChevronDown, ChevronRight, CircleAlert, Ellipsis, FlaskConical, Images, Layers3, Menu, MessagesSquare, Moon, PanelLeftClose, PanelLeftOpen, Plus, Search, Settings as SettingsIcon, Sun, Workflow, X } from 'lucide-react';
 import { api, Button, Empty, Field, go, Load, Logo, Modal, NAV, url, useData, useDialog } from './common.jsx';
 import Overview,{EventList} from './overview.jsx';
 import Campaigns,{campaignColor} from './campaign-library.jsx';
@@ -9,7 +9,7 @@ import Network,{AccountInspector} from './network.jsx';
 import Creative,{AssetInspector} from './creative.jsx';
 import Studio,{DraftInspector} from './studio.jsx';
 import Engagement from './engagement.jsx';
-import { Analytics, Approvals, Audience, BrandDirectory, Execution, Intelligence, Integrations, JobInspector, Memory, Settings } from './operations.jsx';
+import { Analytics, Approvals, Execution, JobInspector, Settings } from './operations.jsx';
 import {NewWorkspace} from './storyboard.jsx';
 import './styles.css';
 import './workspace.css';
@@ -19,7 +19,9 @@ function getRoute(){return (location.hash.slice(1)||'/campaigns').replace(/^\//,
 function useRoute(){
   const [route,setRoute]=useState(getRoute);
   useEffect(()=>{const read=()=>{setRoute(getRoute());window.scrollTo(0,0);};window.addEventListener('hashchange',read);return()=>window.removeEventListener('hashchange',read);},[]);
-  return route;
+  const aliases={integrations:['network'],agents:['settings','logs'],orchestrator:['settings','logs'],
+    brands:['settings','brands'],memory:['settings','brands'],audiences:['analytics']};
+  return Object.hasOwn(aliases,route[0])?aliases[route[0]]:route;
 }
 function Palette({env,onClose,onCreate,onAccount,onAsset}){
   const ref=useDialog(onClose);
@@ -27,7 +29,7 @@ function Palette({env,onClose,onCreate,onAccount,onAsset}){
   const campaigns=useData(url('/campaigns',env)).data||[], accounts=useData(url('/accounts',env)).data||[], assets=useData('/assets').data||[];
   const options=[
     {key:'new',label:'Create campaign',type:'Action',Icon:Plus,action:onCreate},
-    ...flat.map(([id,title,Icon])=>({key:id,label:names[id]||title,detail:names[id]?title:'',type:'Navigate',Icon:icons[id]||Icon,action:()=>go('/'+id)})),
+    ...flat.map(([id,title,Icon])=>({key:id,label:title,detail:'',type:'Navigate',Icon:icons[id]||Icon,action:()=>go('/'+id)})),
     ...campaigns.map(c=>({key:c.id,label:c.name,detail:c.id+' '+c.brand,type:'Campaign',action:()=>go('/campaigns/'+c.id)})),
     ...accounts.map(a=>({key:a.id,label:a.name,detail:a.handle+' '+a.market,type:'Account',action:()=>onAccount(a.id)})),
     ...assets.map(a=>({key:a.id,label:a.name,detail:a.media_type,type:'Asset',action:()=>onAsset(a.id)}))
@@ -47,10 +49,9 @@ function Palette({env,onClose,onCreate,onAccount,onAsset}){
     <div className="palette-footer"><kbd>↑</kbd><kbd>↓</kbd> Navigate <kbd>↵</kbd> Select</div>
   </div></div>;
 }
-const primaryPages=['campaigns','creative','engagement','approvals','analytics'];
-const secondaryPages=['integrations','settings'];
-const names={creative:'Media library',studio:'Content studio',network:'Accounts',execution:'Execution monitor',audiences:'Audience insights'};
-const icons={campaigns:Workflow,creative:Images,engagement:MessagesSquare,settings:SettingsIcon,integrations:Blocks};
+const primaryPages=['overview','network','campaigns','studio','creative','engagement','execution','approvals','analytics'];
+const secondaryPages=['settings'];
+const icons={campaigns:Workflow,creative:Images,engagement:MessagesSquare,settings:SettingsIcon};
 function Sidebar({page,id,theme,setTheme,status,open,close,profile,showProfile,starred,collapse,collapsed,showPalette}){
   const campaigns=status?.campaigns||[];
   const favorites=campaigns.filter(c=>starred.includes(c.id));
@@ -58,7 +59,7 @@ function Sidebar({page,id,theme,setTheme,status,open,close,profile,showProfile,s
   const item=key=>{
     const [,label,DefaultIcon]=flat.find(([k])=>k===key);
     const Icon=icons[key]||DefaultIcon;
-    const text=names[key]||label;
+    const text=label;
     return <a href={'#/'+key} key={key} className={key===page?'current':''} aria-current={key===page?'page':undefined} aria-label={text} title={text} onClick={close}>
       <Icon size={18}/><span>{text}</span>{key==='approvals'&&status?.pending>0&&<small className="nav-counter">{status.pending}</small>}
     </a>;
@@ -77,10 +78,7 @@ function Sidebar({page,id,theme,setTheme,status,open,close,profile,showProfile,s
       <div className="nav-group">
         <h2>Workspace</h2>
         {primaryPages.map(item)}
-        <details className="nav-more" key={page} open={!primaryPages.includes(page)&&!secondaryPages.includes(page)}>
-          <summary title="More tools" onClick={e=>{if(collapsed&&!open){e.preventDefault();collapse();e.currentTarget.parentNode.open=true;}}}><Ellipsis size={18}/><span>More tools</span><ChevronDown size={15}/></summary>
-          {flat.filter(([key])=>![...primaryPages,...secondaryPages].includes(key)).map(([key])=>item(key))}
-        </details>
+
       </div>
       {shortcuts('Starred',favorites)}
       {shortcuts('Recently updated',recent)}
@@ -100,13 +98,13 @@ function TopBar({env,setEnv,status,setMobile,label,page,id,notify,showPalette,co
       <button className="icon-btn mobile-menu" aria-label="Open navigation" onClick={()=>setMobile(true)}><Menu size={21}/></button>
       {collapsed&&<button className="icon-btn desktop-expand" aria-label="Expand sidebar" onClick={collapse}><PanelLeftOpen size={17}/></button>}
       <Layers3 className="crumb-home" size={16}/><span className="crumb-home">Workspace</span><ChevronRight className="crumb-home" size={14}/>
-      <a href={'#/'+page}>{names[page]||label}</a>
+      <a href={'#/'+page}>{label}</a>
       {page==='campaigns'&&id&&<><ChevronRight size={14}/><strong>{id}</strong></>}
     </div>
     <div className="top-actions">
       <button className="icon-btn mobile-search" onClick={showPalette} aria-label="Find anything"><Search size={18}/></button>
       <a className={'health '+(health==='Worker online'?'ok':'')} href="#/settings" title={health}><i/>{health}</a>
-      <label className={'environment-switch '+env}><FlaskConical size={15}/><select aria-label="Workspace environment" value={env} onChange={e=>setEnv(e.target.value)}><option value="simulation">Simulation</option><option value="live">Live</option></select><ChevronDown size={13}/></label>
+      <label className={'environment-switch '+env}><FlaskConical size={15}/><select aria-label="Workspace environment" value={env} onChange={e=>setEnv(e.target.value)}><option value="simulation">Sandbox</option><option value="live">Live</option></select><ChevronDown size={13}/></label>
       <button className="icon-btn notification" type="button" aria-label="Notifications" onClick={notify}><Bell size={18}/>{status?.pending>0&&<i/>}</button>
     </div>
   </header>;
@@ -116,11 +114,12 @@ function SignIn({onSignIn}){
   return <div className="login"><form className="panel form-grid" onSubmit={async e=>{e.preventDefault();try{await api('/session','POST',{password});onSignIn();}catch(err){setError(err.message);}}}><a className="wordmark" href="#/campaigns"><Logo/><span>RELAY</span></a><h1>Open your workspace</h1><Field label="Workspace password"><input autoFocus required type="password" value={password} onChange={e=>set(e.target.value)}/></Field>{error&&<div className="form-error">{error}</div>}<Button type="submit" tone="primary">Sign in</Button></form></div>;
 }
 function App(){
-  const [page,id,tab]=useRoute(),[env,setEnvRaw]=useState(()=>localStorage.getItem('relay-env')||import.meta.env.VITE_RELAY_ENV||'simulation'),[theme,setThemeRaw]=useState(()=>localStorage.getItem('relay-theme')||'light');
+  const [page,id,tab]=useRoute(),[selectedEnv,setEnvRaw]=useState(()=>localStorage.getItem('relay-env')||import.meta.env.VITE_RELAY_ENV),[theme,setThemeRaw]=useState(()=>localStorage.getItem('relay-theme')||'light');
   const [refresh,bump]=useState(0),[dialog,setDialog]=useState(null),[drawer,setDrawer]=useState(null),[palette,setPalette]=useState(false),[notice,setNotice]=useState(null),[days,setDays]=useState(30),[mobile,setMobile]=useState(false);
   const timeout=useRef();
   const [sessionRefresh,setSessionRefresh]=useState(0);
   const session=useData('/session',sessionRefresh);
+  const env=selectedEnv||session.data?.default_environment||'simulation';
   const {data:status,error:statusError}=useData(session.data?.authenticated?url('/analytics/overview',env):null,refresh,3000);
   const editor=page==='campaigns'&&!!id;
   const [compact,setCompact]=useState(()=>localStorage.getItem('relay-compact')==='true');
@@ -165,15 +164,10 @@ function App(){
     case 'creative':content=<Creative {...shared}/>;break;
     case 'studio':content=<Studio {...shared}/>;break;
     case 'engagement':content=<Engagement {...shared}/>;break;
-    case 'audiences':content=<Audience {...shared}/>;break;
     case 'execution':content=<Execution {...shared}/>;break;
     case 'analytics':content=<Analytics {...shared}/>;break;
-    case 'agents':case 'orchestrator':content=<Intelligence mode={page} {...shared}/>;break;
-    case 'memory':content=<Memory {...shared}/>;break;
-    case 'brands':content=<BrandDirectory {...shared}/>;break;
     case 'approvals':content=<Approvals {...shared}/>;break;
-    case 'integrations':content=<Integrations {...shared}/>;break;
-    case 'settings':content=<Settings {...shared} setEnv={setEnv} theme={theme} setTheme={setTheme}/>;break;
+    case 'settings':content=<Settings tab={id} {...shared} setEnv={setEnv} theme={theme} setTheme={setTheme}/>;break;
     default:content=<Overview {...shared} days={days} setDays={setDays}/>;
   }
   const inspectorProps={...shared,id:drawer?.id,close:()=>setDrawer(null)};

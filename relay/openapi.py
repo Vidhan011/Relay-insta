@@ -51,8 +51,11 @@ def spec(app,prefix):
                             {"type":"object","properties":CAMPAIGN["properties"]} if route.endpoint=="campaign_detail"
                             else {"type":"object","properties":ASSET_TERMS} if route.endpoint=="asset_profile"
                             else {"type":"object","additionalProperties":True})
+                    if route.endpoint in ("verify_profile", "save_voice"):
+                        fields = ["id"] if route.endpoint=="verify_profile" else ["account_id","niche","voice","audience"]
+                        schema={"type":"object","required":fields,"properties":{k:STRING for k in fields}}
                     content={"application/json":{"schema":schema}}
-                op["requestBody"]={"required":route.endpoint in ("upload","campaigns","campaign_detail"),"content":content}
+                op["requestBody"]={"required":route.endpoint in ("upload","campaigns","campaign_detail","verify_profile","save_voice"),"content":content}
             if route.endpoint=="campaign_action":
                 for p in op["parameters"]:
                     if p["name"]=="action":

@@ -7,7 +7,6 @@ from .db import MEDIA, emit, one, stamp, uid
 from .workflow import Rejected
 
 SIZE=32*1024*1024
-META_IMAGE_LIMIT=8*1024*1024
 Image.MAX_IMAGE_PIXELS=24_000_000
 
 def inspect(data):
@@ -50,20 +49,3 @@ def transform(c,asset,aspect):
     with Image.open(MEDIA/asset["file"]) as im:
         ImageOps.fit(ImageOps.exif_transpose(im).convert("RGB"),sizes[aspect],method=Image.Resampling.LANCZOS).save(buffer,"JPEG",quality=92)
     return insert_asset(c,buffer.getvalue(),asset["brand_id"],asset["name"]+" · "+aspect,asset["caption"],asset["disclosure"],asset["rights_until"],asset["id"],rights_basis=asset["rights_basis"],disclosure_mode=asset["disclosure_mode"])
-
-def instagram_jpeg(asset):
-    """Validate the stored asset is a publishable Instagram JPEG."""
-    try:
-        path=MEDIA/asset["file"]
-        data=path.read_bytes()
-        if len(data)>META_IMAGE_LIMIT:
-            raise Rejected("Instagram images must be 8 MiB or smaller.")
-        with Image.open(io.BytesIO(data)) as image:
-            if image.format!="JPEG":
-                raise Rejected("The stored image must be a JPEG for Instagram.")
-            width,height=ImageOps.exif_transpose(image).size
-            if not 0.8<=width/height<=1.91:
-                raise Rejected("Crop the JPEG to an aspect ratio from 4:5 through 1.91:1.")
-    except (OSError, ValueError, Image.DecompressionBombError):
-        raise Rejected("The stored JPEG could not be decoded. Export a new JPEG and approve it.") from None
-    return data

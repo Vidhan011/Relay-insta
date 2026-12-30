@@ -77,8 +77,8 @@ class EngagementTests(unittest.TestCase):
         with store.db(True) as c:
             c.execute("""INSERT INTO accounts(id,environment,handle,name,market,category,language,followers,reach,fee,status,kind,external_id)
                          VALUES ('ig-live','live','thatldragoguy','thatldragoguy','x','x','x',0,0,0,'Ready','Professional','1784')""")
-            c.execute("INSERT INTO connections(account_id,token,scopes,expires,login_method) VALUES (?,?,?,?,?)",
-                      ("ig-live", meta.cipher().encrypt(b"tok"), store.dump([meta.SCOPE]), "9999-12-31T23:59:59+00:00", "instagram"))
+            c.execute("INSERT INTO connections(account_id,token,scopes,expires,login_method,cloud_name,cloud_id) VALUES (?,?,?,?,?,?,?)",
+                      ("ig-live", meta.cipher().encrypt(b"tok"), "[]", "9999-12-31T23:59:59+00:00", "browserless","alias","key"))
 
     def test_live_requires_connected_account_and_live_flag(self):
         self.live_account()
@@ -87,10 +87,10 @@ class EngagementTests(unittest.TestCase):
         with store.db(True) as c:  # a live account whose connection row is gone cannot comment
             c.execute("DELETE FROM connections WHERE account_id='ig-live'")
             issue = engagement.comment_issue(c, store.one(c, "SELECT * FROM accounts WHERE id='ig-live'"))
-        self.assertEqual(issue, "Connect the account under Integrations.")
+        self.assertEqual(issue, "Verify the Browserless profile in Accounts.")
         with store.db(True) as c:
-            c.execute("INSERT INTO connections(account_id,token,scopes,expires,login_method) VALUES (?,?,?,?,?)",
-                      ("ig-live", meta.cipher().encrypt(b"tok"), store.dump([meta.SCOPE]), "9999-12-31T23:59:59+00:00", "instagram"))
+            c.execute("INSERT INTO connections(account_id,token,scopes,expires,login_method,cloud_name,cloud_id) VALUES (?,?,?,?,?,?,?)",
+                      ("ig-live", meta.cipher().encrypt(b"tok"), "[]", "9999-12-31T23:59:59+00:00", "browserless","alias","key"))
         with patch.object(meta, "list_media", return_value=[{"id": "555", "caption": "Sunset", "permalink": "https://instagram.com/p/x"}]):
             self.post("/engagement/accounts/ig-live/sync")
         post = self.get("/engagement/posts?environment=live")[0]
@@ -135,8 +135,8 @@ class EngagementTests(unittest.TestCase):
         with store.db(True) as c:
             c.execute("""INSERT INTO accounts(id,environment,handle,name,market,category,language,followers,reach,fee,status,kind,external_id)
                          VALUES ('ig-two','live','syntx.dev','syntx.dev','x','x','x',0,0,0,'Ready','Professional','1785')""")
-            c.execute("INSERT INTO connections(account_id,token,scopes,expires,login_method) VALUES (?,?,?,?,?)",
-                      ("ig-two", meta.cipher().encrypt(b"tok2"), "[]", "9999-12-31T23:59:59+00:00", "instagram"))
+            c.execute("INSERT INTO connections(account_id,token,scopes,expires,login_method,cloud_name,cloud_id) VALUES (?,?,?,?,?,?,?)",
+                      ("ig-two", meta.cipher().encrypt(b"tok2"), "[]", "9999-12-31T23:59:59+00:00", "browserless","alias2","key2"))
         with patch.object(meta, "list_media") as listing, patch.object(meta, "media_info_by_url",
                                                                        return_value=("9001", "https://www.instagram.com/syntx.dev/p/DQ6iBFLDaG_/", "caption", "syntx.dev")) as lookup:
             resp = self.post("/engagement/comment-by-link", {"account_id": "ig-live", "url": "https://www.instagram.com/syntx.dev/p/DQ6iBFLDaG_/",

@@ -7,7 +7,7 @@ import time
 from . import meta
 from .db import MEDIA, db, dump, emit, load, migrate, one, rows, set_setting, setting, stamp
 from .seed import seed
-from .studio import claude, content, engagement, tokens
+from .studio import claude, content, engagement
 from .workflow import Rejected, asset_issue, campaign, check_permission, generate, publication_caption, settle, simulate, state
 
 LOG = logging.getLogger("relay.worker")
@@ -25,7 +25,7 @@ def tick():
             advisory=(run["id"],cp,plan)
         for expired in rows(c,"SELECT jobs.*,campaigns.environment,accounts.handle FROM jobs JOIN campaigns ON campaigns.id=jobs.campaign_id JOIN assignments ON assignments.id=assignment_id JOIN accounts ON accounts.id=account_id WHERE jobs.state='Processing' AND lease<=?",(stamp(),)):
             if expired["environment"]=="live":
-                settle(c,expired,"Unknown outcome",expired["external_id"],"Worker interrupted during live request. Verify publication in Meta before recovery.",{})
+                settle(c,expired,"Unknown outcome",expired["external_id"],"Worker interrupted during live request. Verify publication on Instagram before recovery.",{})
             else:
                 settle(c,expired,"Retry scheduled",None,"Worker lease expired",{})
         if setting(c,"emergency")!="1" and setting(c,"worker_paused")!="1":
@@ -76,11 +76,13 @@ def perform_live(job,account,asset,connection):
             raise meta.ProviderError("An Instagram publish was already started. Check the account's profile before any recovery.",uncertain=True)
         asset_file=MEDIA/asset["file"]
         if not asset_file.is_file():
-            raise meta.ProviderError("The stored image file is missing from this server.")
+            raise meta.ProviderError("The stored media file is missing from this server.")
         with db(True) as c:
             cp=campaign(c,job["campaign_id"])
             if setting(c,"emergency")=="1" or cp["state"] in ("Paused","Cancelled") or setting(c,"worker_paused")=="1":
                 raise meta.ProviderError("Publishing suspended before posting to Instagram.",transient=cp["state"]!="Cancelled")
+            account=one(c,"SELECT * FROM accounts WHERE id=?",(account["id"],))
+            connection=one(c,"SELECT * FROM connections WHERE account_id=?",(account["id"],))
             issue=check_permission(c,account) or asset_issue(asset,cp,stamp())
             if issue:
                 raise meta.ProviderError(issue)
@@ -89,13 +91,9 @@ def perform_live(job,account,asset,connection):
             if claimed!=1:
                 raise meta.ProviderError("Publication claim changed. Reconcile the job before recovery.",uncertain=True)
         publish_started=True
-        stage="photo_upload"
+        stage="media_upload"
         diagnostics["media"]={"file":asset["file"],"bytes":asset_file.stat().st_size}
-        if connection.get('login_method')=='unified' and os.getenv('RELAY_META_OAUTH')=='1':
-            from . import graph
-            external=graph.publish_photo(account,connection,asset,publication_caption(asset),job['campaign_id'])
-        else:
-            external=meta.create_media(account,connection,str(asset_file),publication_caption(asset),
+        external=meta.create_media(account,connection,str(asset_file),publication_caption(asset),
                                        alt_text=asset.get("alt_text") or "",ai_generated=bool(asset.get("ai_generated")))
         with db(True) as c:
             c.execute("UPDATE jobs SET external_id=? WHERE id=?",(external,job["id"]))
@@ -118,7 +116,7 @@ def perform_live(job,account,asset,connection):
         settle(c,job,*result,{"stage":stage,**diagnostics})
 
 def studio_loop(stop):
-    """Claude drafting and token renewal run beside publishing, so a slow model call never delays a due post."""
+    """Claude drafting and snapshot maintenance run beside publishing, so a slow model call never delays a due post."""
     next_refresh=0
     while not stop.is_set():
         try:
@@ -128,7 +126,6 @@ def studio_loop(stop):
                 if os.getenv("RAILWAY_PROJECT_ID"):
                     from .snapshots import snapshot
                     snapshot()
-                tokens.refresh_due()
                 next_refresh=time.monotonic()+600
         except Exception:
             LOG.exception("Studio loop failed")
@@ -162,5 +159,6 @@ def main():
 
 if __name__=="__main__":
     from dotenv import load_dotenv
-    load_dotenv()
+    from .db import ROOT
+    load_dotenv(ROOT / ".env")
     main()

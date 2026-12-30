@@ -73,7 +73,7 @@ export function Chart({data}){
 export function StatGrid({data}){
   const net=Object.values(data.network).reduce((a,b)=>a+b,0);
   const stats=[
-    ['Connected accounts',number(net),Network,number(data.network.Ready||0)+' ready to publish','/network'],
+    ['Accounts',number(net),Network,number(data.network.Ready||0)+' ready to publish','/network'],
     ['Active campaigns',number(data.active),Radio,number(data.pending)+' awaiting review','/campaigns'],
     ['Scheduled publications',number(data.scheduled),CalendarDays,'Upcoming queue','/execution'],
     ['Verified publications',number(data.published),CheckCheck,'In reporting window','/execution'],
@@ -85,7 +85,7 @@ export function StatGrid({data}){
 function NetworkHealth({network}){
   const groups=[['Ready','Ready to publish','green'],['Review','Needs review','amber'],['Expired','Expired access','red'],['Disconnected','Disconnected','neutral']].filter(([key],i)=>i===0||network[key]);
   const all=Object.values(network).reduce((a,b)=>a+b,0);
-  return <Panel title="Distribution health" action={<button className="icon-btn" aria-label="Open distribution network" onClick={()=>go('/network')}><ArrowUpRight size={17}/></button>} className="network-health">
+  return <Panel title="Account health" action={<button className="icon-btn" aria-label="Open accounts" onClick={()=>go('/network')}><ArrowUpRight size={17}/></button>} className="network-health">
     {all?<><div className="network-meter">{groups.map(([key,_,tone])=><i key={key} className={tone} style={{width:(network[key]||0)/all*100+'%'}}/>)}</div>
     <div className="network-rows">{groups.map(([key,label,tone])=><button key={key} onClick={()=>go('/network/'+key)}><span><i className={tone}/>{label}</span><b>{number(network[key]||0)}</b></button>)}</div></>:<Empty title="No connected accounts" />}
   </Panel>;
@@ -106,7 +106,7 @@ export default function Overview({env,refresh,onCreate,days,setDays}){
       <Chart key={env} data={data}/>
       <Panel title="Activity feed" subtitle="Recent events from the workspace" action={<span className="live-dot" title="Updates every few seconds"><i/> LIVE FEED</span>} className="feed-panel">
         <EventList events={data.events.filter(e=>e.kind!=='seed').slice(0,5)} limit={5}/>
-        <button className="panel-footer" onClick={()=>go('/execution')}>View execution monitor <ArrowRight size={14}/></button>
+        <button className="panel-footer" onClick={()=>go('/execution')}>View schedule <ArrowRight size={14}/></button>
       </Panel>
       <Panel title="Active campaigns" subtitle={active.length+' campaigns in flight'} action={<button className="text-button" onClick={()=>go('/campaigns')}>All campaigns <ArrowRight size={15}/></button>} className="campaign-panel">
         <CampaignTable items={active.slice(0,4)} overview/>

@@ -63,13 +63,13 @@ def emit(c, kind, message, campaign=None, job=None, severity="info"):
 def migrate():
     with db(True) as c:
         version = c.execute("PRAGMA user_version").fetchone()[0]
-        for number in range(version+1,12):
+        for number in range(version+1,13):
             migration=Path(__file__).parent / "migrations" / f"{number:03}.sql"
             for statement in migration.read_text().split(";"):
                 if statement.strip():
                     c.execute(statement)
             c.execute(f"PRAGMA user_version={number}")
-        # instagrapi session storage; added without a new file on the only machine with a full disk.
+        # Preserve compatibility with pre-migration databases.
         columns=[row[1] for row in c.execute("PRAGMA table_info(connections)")]
         if "session" not in columns:
             c.execute("ALTER TABLE connections ADD COLUMN session BLOB")

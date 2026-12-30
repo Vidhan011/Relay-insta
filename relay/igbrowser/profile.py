@@ -1,44 +1,29 @@
-"""Per-account Chromium profiles, the profile lock, and in-page Instagram reads."""
+"""Cloud browser sessions, the profile lock, and in-page Instagram reads."""
 import contextlib
 import fcntl
-import json
-import os
 import re
 import time
-from pathlib import Path
 
-from ..browser_runtime import local_backend, persistent_context
+from ..browser_runtime import persistent_context
 from .. import db as store
 from ..meta import ProviderError
 
 HOME = "https://www.instagram.com/"
-LOGIN_URL = "https://www.instagram.com/accounts/login/"
-WEB_APP_ID = "936619743392459"  # the public app id the instagram.com web client sends
-VIEWPORT = {"width": 1280, "height": 800}
 REAUTH = ("Instagram signed this account out or asked for a security check. "
-          "Sign in again under Integrations → Instagram → Sign in with browser.")
-_KEY = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+          "Refresh the login in Browserless, then verify it in Accounts.")
 
 
 def root():
-    path = Path(os.getenv("RELAY_BROWSER_PROFILES", store.DATA / "browser_profiles"))
+    path = store.DATA / "account_locks"
     path.mkdir(parents=True, exist_ok=True, mode=0o700)
     return path
 
 
-def profile_dir(key):
-    if not _KEY.match(str(key)):
-        raise ProviderError("Invalid browser profile id.")
-    return root() / str(key)
-
-
-def headless():
-    return os.getenv("RELAY_BROWSER_HEADLESS") == "1"
-
-
 @contextlib.contextmanager
 def locked(key, timeout=180):
-    """One browser per profile at a time (Chromium refuses to share a profile)."""
+    """Serialize actions across the worker and dashboard."""
+    if not re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", str(key)):
+        raise ProviderError("Invalid account lock.")
     lock_path = root() / f"{key}.lock"
     with open(lock_path, "w") as handle:
         deadline = time.monotonic() + timeout
@@ -57,32 +42,13 @@ def locked(key, timeout=180):
             fcntl.flock(handle, fcntl.LOCK_UN)
 
 
-def launch(path, *, show=None, profile_name=None):
-    path.mkdir(parents=True, exist_ok=True, mode=0o700)
-    extra = {}
-    if show and os.getenv("RELAY_EMBEDDED_DISPLAY")=="1" and os.getenv("RELAY_DATA","").startswith("/tmp/relay-display-"):
-        extra.update(args=["--kiosk","--window-size=1366,960","--disable-sync"],accept_downloads=False)
-    record = os.getenv("RELAY_BROWSER_RECORD_DIR")
-    if record:  # opt-in screen recording of the automation browser, e.g. for demos
-        Path(record).mkdir(parents=True, exist_ok=True)
-        extra.update(record_video_dir=record, record_video_size=VIEWPORT)
-    # A visible sign-in window is always local: a human types into it.
-    backend = local_backend() if show else None
-    return persistent_context(
-        str(path), backend=backend, profile_name=profile_name,
-        headless=headless() if show is None else not show,
-        viewport=VIEWPORT, device_scale_factor=1, locale="en-US", **extra)
-
-
 @contextlib.contextmanager
-def session(key, expected_user_id=None, profile_name=None):
-    """A signed-in page for the profile: yields (context, page)."""
-    path = profile_dir(key)
-    if not path.is_dir():
-        raise ProviderError(REAUTH)
-    with locked(key), launch(path, profile_name=profile_name) as ctx:
+def session(key, expected_user_id=None, *, profile_name):
+    with locked(key), persistent_context(profile_name) as ctx:
         page = ctx.pages[0] if ctx.pages else ctx.new_page()
-        page.goto(HOME, wait_until="domcontentloaded", timeout=45_000)
+        response = page.goto(HOME, wait_until="domcontentloaded", timeout=45_000)
+        if not page.url.startswith(HOME) or (response and response.status >= 400):
+            raise ProviderError("Instagram is unavailable. Check the session in Browserless.")
         ensure_signed_in(ctx, page, expected_user_id)
         yield ctx, page
 
@@ -112,44 +78,6 @@ def ensure_signed_in(ctx, page, expected_user_id=None):
         raise ProviderError("The saved browser profile is signed in to a different Instagram account. "
                             "Sign in again with the right account.")
     return user
-
-
-_FETCH = """async ([path, appId]) => {
-  const r = await fetch(path, {credentials: 'include', headers: {
-    'X-IG-App-ID': appId, 'X-Requested-With': 'XMLHttpRequest', 'Accept': 'application/json'}});
-  return {status: r.status, url: r.url, body: await r.text()};
-}"""
-
-
-def api(page, path):
-    """GET an instagram.com JSON endpoint as the signed-in web client."""
-    if not path.startswith("/api/"):
-        raise ValueError("Only instagram.com /api/ paths are read.")
-    if not (page.url or "").startswith(HOME):
-        page.goto(HOME, wait_until="domcontentloaded", timeout=45_000)
-    try:
-        result = page.evaluate(_FETCH, [path, WEB_APP_ID])
-    except Exception as error:  # e.g. the page navigated mid-request
-        if error.__class__.__name__ == "TargetClosedError":
-            raise
-        raise ProviderError(f"The Instagram page was busy ({str(error).splitlines()[0][:120]}). Try again.",
-                            transient=True) from None
-    status, text = result["status"], result["body"] or ""
-    try:
-        data = json.loads(text)
-    except json.JSONDecodeError:
-        data = None
-    message = (data or {}).get("message", "") if isinstance(data, dict) else ""
-    if status in (401, 403) or on_security_page(result.get("url")) or message in ("login_required", "checkpoint_required",
-                                                                                   "challenge_required"):
-        raise ProviderError(REAUTH)
-    if status == 429 or message == "Please wait a few minutes before you try again.":
-        raise ProviderError("Instagram is rate limiting this account. Try again later.", transient=True)
-    if status == 404:
-        raise ProviderError("That post was not found. It may be private, deleted, or the URL is wrong.")
-    if status >= 400 or not isinstance(data, dict):
-        raise ProviderError(f"Instagram returned an unexpected response (HTTP {status}).", transient=status >= 500)
-    return data
 
 
 _ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"

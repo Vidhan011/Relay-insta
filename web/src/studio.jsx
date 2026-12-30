@@ -24,7 +24,7 @@ function ImportProfiles({onClose,onDone}){
     try{onDone((await api('/studio/profiles/import','POST',{yaml:text})).imported);}catch(err){setError(err.message);}finally{setBusy(false);}
   }
   return <form className="dialog-body form-grid" onSubmit={submit}>
-    <label className="drop"><FileUp size={22}/><strong>Choose accounts.yaml</strong><small>The Insta-orchestrator accounts file. Personas are matched to connected accounts by handle.</small>
+    <label className="drop"><FileUp size={22}/><strong>Choose accounts.yaml</strong><small>Optional bulk import. Personas are matched to connected accounts by handle.</small>
       <input aria-label="accounts.yaml file" type="file" accept=".yaml,.yml,text/yaml" onChange={async e=>{const f=e.target.files[0];if(f)setText(await f.text());}}/></label>
     <Field label="Or paste its contents"><textarea rows={8} value={text} onChange={e=>setText(e.target.value)} placeholder="accounts:&#10;  - account_id: fitness_guru&#10;    handle: ironpath_fit"/></Field>
     {error&&<div className="form-error" role="alert">{error}</div>}
@@ -77,7 +77,7 @@ export default function Studio({env,refresh,invalidate,toast,onDraft}){
       actions={<Button icon={BookOpen} onClick={()=>setDialog({kind:'import'})}>Import accounts.yaml</Button>}/>
     {status&&!status.claude&&<div className="notice warning section-gap" role="status">Claude is not configured. Set ANTHROPIC_API_KEY for the server and worker, then restart RELAY.</div>}
     {status?.claude&&<div className="notice section-gap"><Sparkles size={15}/>Drafting with {status.model}. Formats the publisher supports today: {status.formats.join(', ')}.</div>}
-    {!list.length?<Panel><Empty icon={BookOpen} title="No voice profiles yet" text="Import your Insta-orchestrator accounts.yaml to add each account's persona, audience and hashtag groups."/></Panel>
+    {!list.length?<Panel><Empty icon={BookOpen} title="No voice profiles yet" text="Open a verified account in Accounts to set its writing style, or import voices in bulk."/></Panel>
       :<div className="studio-grid section-gap">{list.map(p=><ProfileCard key={p.id} p={p} accounts={accounts} toast={toast} onChanged={invalidate} onNext={profile=>setDialog({kind:'next',profile})}/>)}</div>}
     <Panel title="Claude drafts" subtitle={drafts.length+' drafts'} className="section-gap">
       {!drafts.length?<Empty icon={PenLine} title="No drafts yet" text="Select Draft next post on an account."/>:
@@ -85,7 +85,7 @@ export default function Studio({env,refresh,invalidate,toast,onDraft}){
         <td>@{d.handle}</td><td className="studio-beat"><button className="text-link" onClick={e=>{e.stopPropagation();onDraft(d.id);}}>{d.beat}</button><small className="muted block">Beat {d.beat_index+1}{d.beat_total?' of '+d.beat_total:''} · {d.format}</small></td>
         <td className="studio-caption">{d.caption.slice(0,140)}{d.caption.length>140?'…':''}</td><td>{relative(d.created)}</td><td><Badge tone={tone}>{stage}</Badge></td></tr>;})}</DataTable>}
     </Panel>
-    {dialog?.kind==='import'&&<Modal title="Import voice profiles" description="From an Insta-orchestrator accounts.yaml" onClose={()=>setDialog(null)}><ImportProfiles onClose={()=>setDialog(null)} onDone={items=>{setDialog(null);invalidate();toast(items.length+' voice profiles imported · '+items.filter(i=>i.linked).length+' linked to accounts.');}}/></Modal>}
+    {dialog?.kind==='import'&&<Modal title="Import voice profiles" description="Optional bulk import from accounts.yaml" onClose={()=>setDialog(null)}><ImportProfiles onClose={()=>setDialog(null)} onDone={items=>{setDialog(null);invalidate();toast(items.length+' voice profiles imported · '+items.filter(i=>i.linked).length+' linked to accounts.');}}/></Modal>}
     {dialog?.kind==='next'&&<Modal title={'Draft the next post · @'+dialog.profile.handle} onClose={()=>setDialog(null)}><NextPost profile={dialog.profile} onClose={()=>setDialog(null)} onDone={()=>{setDialog(null);invalidate();toast('Claude is drafting. The draft appears here when it is ready.');}}/></Modal>}
   </>;
 }

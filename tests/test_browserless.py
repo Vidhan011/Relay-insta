@@ -1,71 +1,145 @@
 import os
-import tempfile
-import threading
 import unittest
-from pathlib import Path
 from unittest.mock import MagicMock, patch
+from urllib.parse import parse_qs, urlsplit
 
-from flask import Flask, request
-from relay import browserless, meta
-from relay.igbrowser.agent import Executor
+import httpx
+
+from relay import browserless, browser_runtime, db, meta
+from relay.igbrowser import ops, profile
+from relay.workflow import Rejected
+from tests import test_studio
 
 
-class BrowserlessTests(unittest.TestCase):
-    def setUp(self):
-        self.enterContext(patch.dict(os.environ, {"BROWSERLESS_TOKEN": "test", "RELAY_BROWSER_BACKEND": "browserless"}))
+class ProfileTests(unittest.TestCase):
+    setUp = test_studio.StudioTests.setUp
+    post = test_studio.StudioTests.post
+    send = test_studio.StudioTests.send
+    get = test_studio.StudioTests.get
+    item = {"name":"my alias", "id":"abc", "cookies":8}
+    user = {"username":"realuser","user_id":"123"}
 
-    def test_session_ownership_and_close(self):
-        app = Flask(__name__)
-        app.secret_key = "fixture"
-        browserless.register(app, "/api", lambda: request.get_json())
-        owner = app.test_client()
-        ready = threading.Event()
-        done = threading.Event()
+    def register(self):
+        return browserless.connect_browser(self.user,"abc","my alias")
 
-        def viewer(stop, status, preview):
-            status.update(state="live", url="https://example.browserless.io/session")
-            ready.set()
-            stop.wait(3)
-            done.set()
+    def test_inventory_pagination_and_secret_filtering(self):
+        def reply(r):
+            offset = int(r.url.params["offset"])
+            return httpx.Response(200,json=[{"name":str(i),"id":str(i),"cookieCount":8,"secret":"private"}
+                                           for i in range(offset, min(offset+100,101))])
+        with patch.dict(os.environ,BROWSERLESS_TOKEN="secret"), \
+                patch.object(httpx, "Client", return_value=httpx.Client(transport=httpx.MockTransport(reply))), patch.object(profile,"session") as launch:
+            result = self.post("/browserless/sync")
+            self.assertEqual(len(result["profiles"]),101)
+            self.assertNotIn("private", str(result))
+            launch.assert_not_called()
 
-        with patch.object(browserless, "interact", viewer):
-            ticket = owner.post("/api/browserless", json={"mode": "preview"}).json
-            self.assertTrue(ready.wait(2))
-            self.assertEqual(owner.post("/api/browserless", json={"mode": "preview"}).status_code, 409)
-            route = "/api/browserless/status"
-            self.assertEqual(app.test_client().post(route, json=ticket).status_code, 404)
-            self.assertEqual(owner.post(route, json=ticket).json["state"], "live")
-            owner.post(route, json={**ticket, "close": True})
-            self.assertTrue(done.wait(2))
-            self.assertEqual(owner.post(route, json=ticket).status_code, 404)
-
-    def test_existing_connection_preserved(self):
+    def test_alias_and_session_without_local_profile(self):
         ctx = MagicMock()
+        ctx.cookies.return_value = [{"name":"sessionid","value":"opaque"},{"name":"ds_user_id","value":"123"}]
         page = ctx.pages[0]
-        page.url = "https://www.instagram.com/"
+        page.url = profile.HOME
         page.goto.return_value.status = 200
-        ctx.new_cdp_session.return_value.send.return_value = {"liveURL":"https://production-sfo.browserless.io/live"}
-        stop = MagicMock()
-        stop.wait.return_value = stop.is_set.return_value = False
-        with patch.object(browserless.runtime, "persistent_context") as launch, \
-             patch.object(browserless.profile, "signed_in_user", return_value="123"), \
-             patch.object(browserless.profile, "locked"), patch.object(browserless, "db"), \
-             patch.object(browserless.ops, "identify", return_value={"username":"test"}), \
-             patch.object(browserless, "one", return_value={"id":"existing"}), \
-             patch.object(browserless.runtime, "save_session") as save:
+        with patch.object(browserless,"inventory",return_value={"abc":self.item}), \
+             patch.object(profile,"persistent_context") as launch, patch.object(ops,"identify",return_value=self.user):
             launch.return_value.__enter__.return_value = ctx
-            with self.assertRaisesRegex(meta.ProviderError, "already linked"):
-                browserless.interact(stop, {}, False)
-            save.assert_not_called()
-            ctx.new_cdp_session.return_value.send.assert_called_once_with("Browserless.liveURL", {"timeout":90000})
+            linked = self.post("/browserless/verify",{"id":"abc"})
+            self.assertEqual(linked,self.post("/browserless/verify",{"id":"abc"}))
+            stored = self.get("/accounts?environment=live")
+            self.assertEqual(len(stored),1)
+            self.assertEqual(stored[0]["cloud_name"],"my alias")
+            self.assertNotIn("token",stored[0])
+            with db.db() as c:
+                connection = db.one(c, "SELECT * FROM connections WHERE cloud_id='abc'")
+            with ops._open(stored[0],connection):
+                pass
+            launch.assert_called_with("my alias")
+            self.assertFalse((db.DATA / "browser_profiles").exists())
+            ctx.cookies.return_value[1]["value"]="999"
+            self.post("/browserless/verify",{"id":"abc"},409)
+            saved = self.get("/accounts/"+linked["account_id"])
+            self.assertEqual((saved["status"],saved["external_id"]),("Review","123"))
 
-    def test_upload_sends_bytes_once(self):
-        with tempfile.TemporaryDirectory() as folder:
-            path = Path(folder) / "approved.mp4"
-            path.write_bytes(b"video")
-            chooser = MagicMock()
-            executor = Executor(MagicMock(), MagicMock(), [], str(path))
-            executor._choose(chooser)
-            with self.assertLogs("relay.igbrowser.agent", "WARNING"):
-                executor._choose(chooser)
-            chooser.set_files.assert_called_once_with({"name":"approved.mp4","buffer":b"video","mimeType":"video/mp4"})
+    def test_disappearing_profile_and_duplicate_identity(self):
+        aid=self.register()
+        with self.assertRaises(Rejected):
+            browserless.connect_browser(self.user,"other","new name")
+        with patch.object(browserless,"inventory",return_value={}):
+            self.post("/browserless/sync")
+            self.post("/browserless/verify",{"id":"missing"},404)
+        self.assertEqual(self.get("/accounts/"+aid)["status"],"Review")
+        self.assertEqual(self.register(),aid)
+        self.post("/accounts/"+aid+"/disconnect")
+        self.assertEqual(self.get("/accounts/"+aid)["status"],"Disconnected")
+
+    def test_voice_editor(self):
+        fields=dict(account_id=self.register(),audience="Fans",voice="Warm",niche="Travel")
+        self.post("/studio/voice",fields)
+        self.post("/studio/voice",dict(fields,voice="Precise"))
+        profiles=self.get("/studio/profiles")
+        self.assertEqual([p["voice"] for p in profiles],["Precise"])
+
+    def test_missing_login_and_challenge(self):
+        ctx=MagicMock()
+        page=MagicMock()
+        ctx.cookies.return_value=[]
+        with self.assertRaises(meta.ProviderError):
+            profile.ensure_signed_in(ctx,page)
+        ctx.cookies.return_value=[{"name":"sessionid","value":"s"},{"name":"ds_user_id","value":"123"}]
+        page.url=profile.HOME+"challenge/"
+        with self.assertRaises(meta.ProviderError):
+            profile.ensure_signed_in(ctx,page)
+
+    def test_no_legacy_password_fallback(self):
+        with self.assertRaises(meta.ProviderError):
+            meta.list_media({},{"login_method":"instagram","token":b"old"})
+
+    def test_endpoint(self):
+        with patch.dict(os.environ,BROWSERLESS_TOKEN="token"):
+            self.assertEqual(parse_qs(urlsplit(browser_runtime._browserless_url("alias +")).query)["profile"],["alias +"])
+            with self.assertRaises(meta.ProviderError):
+                browser_runtime._browserless_url()
+            with patch.dict(os.environ,BROWSERLESS_ENDPOINT="wss://example.org"):
+                with self.assertRaises(meta.ProviderError):
+                    browser_runtime._browserless_url("foo")
+
+    def test_identity_must_match_page_data(self):
+        page=MagicMock(url=profile.HOME)
+        with patch.object(ops,"_nav_username",return_value="realuser"), patch.object(ops,"_visit") as visit:
+            for users in ({},{"123":{"username":"someone_else"}},{"444":{"username":"realuser"}}):
+                visit.return_value=({}, {}, users)
+                with self.assertRaises(meta.ProviderError):
+                    ops.identify(page,"123")
+            visit.return_value=({}, {}, {"123":{"username":"realuser","follower_count":8}})
+            self.assertEqual(ops.identify(page,"123")["followers_count"],8)
+
+    def test_failed_inventory_keeps_existing_account_and_redacts_token(self):
+        aid=self.register()
+        transport=httpx.MockTransport(lambda _: httpx.Response(401))
+        with patch.dict(os.environ,BROWSERLESS_TOKEN="private_token"), \
+             patch.object(httpx,"Client",return_value=httpx.Client(transport=transport)):
+            result=self.post("/browserless/sync",{},502)
+            self.assertNotIn("private_token", str(result))
+        self.assertEqual(self.get("/accounts/"+aid)["status"],"Ready")
+
+    def test_migration_preserves_history_and_requires_fresh_verification(self):
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as work, patch.object(db,"DATA",Path(work)), patch.object(db,"MEDIA",Path(work)/"media"):
+            with db.db(True) as c:
+                for n in range(1,12):
+                    sql=(Path(db.__file__).parent/"migrations"/f"{n:03}.sql").read_text()
+                    c.executescript(sql)
+                c.execute("PRAGMA user_version=11")
+                c.execute("""INSERT INTO accounts(id,environment,handle,name,market,category,language,followers,reach,fee,status,external_id)
+                             VALUES ('old','live','realuser','Name','IN','Travel','English',10,0,0,'Ready','123')""")
+                c.execute("INSERT INTO connections(account_id,token,scopes,expires) VALUES ('old',?,'[]','old')",(b"old",))
+            db.migrate()
+            with db.db() as c:
+                self.assertEqual(db.one(c,"SELECT status FROM accounts")["status"],"Review")
+            self.assertEqual(self.register(),"old")
+            db.migrate()
+            with db.db() as c:
+                self.assertEqual(db.one(c,"SELECT status FROM accounts")["status"],"Ready")
+                self.assertFalse(c.execute("pragma foreign_key_check").fetchall())
+                self.assertEqual(c.execute("pragma integrity_check").fetchone()[0],"ok")

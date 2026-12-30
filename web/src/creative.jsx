@@ -11,7 +11,7 @@ export default function Creative({refresh,invalidate,toast,onAsset}){
   if(!data)return <Load error={error}/>;
   const items=data.filter(a=>(!type||a.media_type.startsWith(type))&&[a.name,a.brand,a.media_type,a.caption].join(' ').toLowerCase().includes(search.toLowerCase()));
   return <>
-    <PageHead title="Creative studio" description="Manage campaign media, content versions, rights and approvals." actions={<Button tone="primary" icon={Upload} onClick={()=>setUpload(true)}>Upload creative</Button>}/>
+    <PageHead title="Media Library" description="Manage campaign media, content versions, rights and approvals." actions={<Button tone="primary" icon={Upload} onClick={()=>setUpload(true)}>Upload creative</Button>}/>
     <Panel title="Asset library" subtitle={items.length+' assets'}>
       <div className="toolbar"><SearchBox value={search} onChange={setSearch} placeholder="Search creative assets…"/>
       <select value={type} aria-label="Asset type" onChange={e=>setType(e.target.value)}><option value="">All asset types</option><option value="image/">Images</option><option value="video/">Videos</option><option value="application/">Documents</option></select>

@@ -11,13 +11,12 @@ from zoneinfo import ZoneInfo
 from pathlib import Path
 
 from dotenv import load_dotenv
-load_dotenv()
+load_dotenv(Path(__file__).resolve().parents[1] / ".env")
 
-from flask import redirect, Flask, abort, jsonify, render_template_string, request, send_from_directory, session
+from flask import Flask, abort, jsonify, render_template_string, request, send_from_directory, session
 from werkzeug.exceptions import HTTPException
 
-from . import media, meta, storyboard, graph, browser_runtime, browserless
-from urllib.parse import urlparse
+from . import media, meta, storyboard, browserless
 from .db import MEDIA, ROOT, db, dump, emit, load, now, one, rows, set_setting, setting, stamp, uid
 from .seed import seed, seed_records
 from .openapi import spec
@@ -155,7 +154,7 @@ def operations_status():
     snapshots=sorted((DATA/'snapshots').glob('????-??-??.sqlite'))
     with db() as c:
         beat=setting(c,"heartbeat")
-        return {"worker_online":bool(beat and beat>=stamp(-90)), "heartbeat":beat,
+        return {"browserless":bool(os.getenv("BROWSERLESS_TOKEN")), "model":studio_claude.MODEL if studio_claude.available() else None, "worker_online":bool(beat and beat>=stamp(-90)), "heartbeat":beat,
                 "last_snapshot":snapshots[-1].stem if snapshots else None,
                 "snapshots":len(snapshots),"live_publishing":os.getenv("META_LIVE_ENABLED")=="1",
                 "unverified":one(c,"SELECT count(*) n FROM jobs j JOIN campaigns cp ON cp.id=j.campaign_id WHERE cp.environment='live' AND j.state='Unknown outcome'")['n']}
@@ -169,7 +168,7 @@ def login():
         if password and not secrets.compare_digest(short(body(),"password",512).encode(),password.encode()):
             raise Rejected("Incorrect workspace password.",401)
         session["auth"]=True
-    return {"authenticated":not password or bool(session.get("auth")),"role":"Workspace operator","demo":not bool(password)}
+    return {"authenticated":not password or bool(session.get("auth")),"role":"Workspace operator","demo":not bool(password),"default_environment":"live" if os.getenv("BROWSERLESS_TOKEN") else "simulation"}
 
 SUMMARY="""SELECT campaigns.*, brands.name brand,
   (SELECT COUNT(*) FROM (SELECT account_id FROM selections WHERE campaign_id=campaigns.id
@@ -333,7 +332,7 @@ def brands():
 @app.get(API+"/accounts")
 def account_list():
     with db() as c:
-        return jsonify(rows(c,"""SELECT accounts.status,accounts.*,connections.refreshed FROM accounts LEFT JOIN connections ON account_id=accounts.id
+        return jsonify(rows(c,"""SELECT accounts.status,accounts.*,connections.cloud_name,connections.cloud_id,connections.refresh_error,connections.refreshed FROM accounts LEFT JOIN connections ON account_id=accounts.id
             WHERE environment=? AND accounts.status<>'Archived' ORDER BY name""",(environment(),)))
 
 @app.route(API+"/accounts/<aid>",methods=["GET","PATCH"])
@@ -349,9 +348,10 @@ def account_detail(aid):
             c.execute("UPDATE accounts SET category=?,status=? WHERE id=?",(category,status,aid))
             emit(c,"integration" if item["environment"]=="live" else "account",f"Account updated · @{item['handle']}")
             item=pick(c,"accounts",aid)
-        connection=one(c,"SELECT refreshed FROM connections WHERE account_id=?",(aid,))
+        connection=one(c,"SELECT refreshed,cloud_id,cloud_name,refresh_error FROM connections WHERE account_id=?",(aid,))
         if connection:
-            item["connected"]=True
+            item.update(connection)
+            item["connected"]=bool(connection["cloud_id"])
             item["refreshed"]=connection["refreshed"]
         item["assignments"]=rows(c,"SELECT campaigns.id,campaigns.name,campaigns.state FROM campaigns JOIN selections ON campaign_id=campaigns.id WHERE account_id=?",(aid,))
         return item
@@ -367,13 +367,7 @@ def account_action(aid,action):
     with db() as c:
         item=pick(c,"accounts",aid)
         connection=one(c,"SELECT * FROM connections WHERE account_id=?",(aid,))
-    if action=="sync" and item["environment"]=="live":
-        if not connection or not connection["token"]:
-            raise Rejected("Connect the account first.")
-        info=meta.account_profile(item,connection)
-        with db(True) as c:
-            c.execute("UPDATE accounts SET followers=?,handle=? WHERE id=?",(info.get("followers_count",item["followers"]),info.get("username",item["handle"]),aid))
-    elif action=="disconnect":
+    if action=="disconnect" and item["environment"]=="live":
         with db(True) as c:
             c.execute("DELETE FROM connections WHERE account_id=?",(aid,))
             c.execute("UPDATE accounts SET status='Disconnected' WHERE id=?",(aid,))
@@ -523,23 +517,6 @@ def serve_media(asset,public=False):
     response.headers["Content-Security-Policy"]="default-src 'none'; sandbox"
     return response
 
-@app.get("/meta-media/<token>")
-def graph_photo(token):
-    from itsdangerous import BadData
-    if not graph.enabled() or os.getenv("META_LIVE_ENABLED")!="1":
-        abort(404)
-    try:
-        aid=graph.media_signer().loads(token,max_age=900)
-    except BadData:
-        abort(404)
-    with db() as c:
-        asset=one(c,"SELECT * FROM assets WHERE id=? AND status='Approved' AND media_type='image/jpeg'",(aid,))
-    if not asset:
-        abort(404)
-    response=serve_media(asset,True)
-    response.headers["Cache-Control"]="private, no-store"
-    return response
-
 @app.get(API+"/assets/<aid>/file")
 def asset_file(aid):
     with db() as c:
@@ -622,41 +599,6 @@ def run_detail(rid):
         run["input"]=load(run["input"])
         run["steps"]=[{**step,"output":load(step["output"])} for step in rows(c,"SELECT * FROM steps WHERE run_id=? ORDER BY position",(rid,))]
         return run
-
-@app.post(API+"/assistant/query")
-def assist():
-    data=body()
-    with db() as c:
-        c.execute("BEGIN")
-        cp = campaign(c, short(data, "campaign_id"))
-        run = last_run(c, cp["id"])
-        approvals = rows(c, "SELECT * FROM approvals WHERE campaign_id=? ORDER BY created DESC", (cp["id"],))
-        guidance = lifecycle(cp, run, approvals)["guidance"]
-        query = short(data, "query", 500, required=True).lower()
-        if any(term in query for term in ("next", "status", "what should", "approv", "block", "missing")):
-            blockers = run["output"].get("blockers", []) if run and run["status"] == "Blocked" else []
-            return {"answer": " ".join([guidance, *blockers])}
-        if any(term in query for term in ("result", "reach", "impressions")):
-            stats = analytics(c, cp["environment"], cp["id"], 90)
-            return {"answer": f"Last 90 days · {cp['environment']} · {stats['published']} verified publications, "
-                    f"{stats['metrics'].get('reach', 'unavailable')} reach, "
-                    f"{stats['metrics'].get('impressions', 'unavailable')} impressions."}
-        if any(term in query for term in ("fail", "job", "publish", "retry")):
-            jobs = get_job_list(c, cp["id"], cp["environment"])
-            exceptions = [f"@{j['handle']}: {j['state']} — {j['error'] or 'See job'}" for j in jobs
-                          if j["state"] in ("Failed", "Blocked", "Unknown outcome", "Retry scheduled")]
-            return {"answer": "\n".join(exceptions) if exceptions else
-                    f"{sum(j['state']=='Verified' for j in jobs)} verified publications. {guidance}"}
-        if not run or run["status"] in ("Queued", "Superseded"):
-            return {"answer": guidance}
-        if "budget" in query:
-            return {"answer":f"Remaining plan budget: {cp['currency']} {run['output']['remaining']/100:,.2f}."}
-        if any(term in query for term in ("creator", "account", "excluded", "match")):
-            matching = next((s["output"] for s in run["steps"] if s["agent"] == "Creator Matching"), {})
-            reasons = [f"{r['account']}: {r['reason']}" for r in matching.get("exclusions", [])]
-            return {"answer": " ".join([f"{run['output'].get('count', 0)} assignments. "
-                                        "Ranking uses market fit, language fit and reach.", *reasons])}
-        return {"answer": guidance}
 
 @app.get(API+"/approvals")
 def approval_list():
@@ -833,117 +775,10 @@ def change_setting(key):
         emit(c,"system",f"{key.replace('_',' ').capitalize()} {'enabled' if enabled else 'disabled'}",severity="warning")
     return {"enabled":enabled}
 
-@app.get(API+"/integrations")
-@app.get(API+"/integrations/instagram/status")
-def integrations():
-    with db() as c:
-        connections=rows(c,"""SELECT accounts.id,accounts.handle,accounts.name,accounts.status,connections.refreshed,connections.refresh_error,connections.login_method,
-                        (SELECT handle FROM voice_profiles WHERE voice_profiles.account_id=accounts.id) voice_profile
-                        FROM accounts JOIN connections ON account_id=accounts.id WHERE accounts.environment='live'""")
-        return {"instagram":{"browserless":browser_runtime.remote(),"embedded":os.getenv("RELAY_EMBEDDED_DISPLAY")=="1","oauth":graph.enabled(),"configured":graph.configured() if graph.enabled() else meta.configured(),"live_enabled":os.getenv("META_LIVE_ENABLED")=="1",
-                            "connections":connections},
-                "model":studio_claude.MODEL if studio_claude.available() else None}
-
-@app.get(API+"/integrations/instagram/authorize")
-def authorize():
-    if not graph.configured():
-        raise Rejected("Configure the Meta app, redirect and credential encryption key before connecting.")
-    if graph.login_method()=="unified":
-        origin=urlparse(os.environ["META_REDIRECT_URI"])
-        if request.host.casefold()!=origin.netloc.casefold():
-            return redirect(f"https://{origin.netloc}/#/integrations")
-    state=secrets.token_urlsafe(32)
-    sid=session.setdefault("oauth_sid",secrets.token_urlsafe(32))
-    with db(True) as c:
-        c.execute("DELETE FROM oauth_states WHERE expires<?",(stamp(),))
-        c.execute("INSERT INTO oauth_states VALUES (?,?,?)",(state,sid,stamp(600)))
-    return redirect(graph.authorize_url(state))
-
-@app.get(API+"/integrations/instagram/callback")
-def callback():
-    if not graph.configured():
-        abort(404)
-    if not request.query_string:
-        return "RELAY Instagram OAuth callback is reachable. Start authorisation from RELAY."
-    state=request.args.get("state","")
-    with db(True) as c:
-        saved=one(c,"SELECT * FROM oauth_states WHERE state=?",(state,))
-        if not saved or saved["expires"]<stamp() or saved["session_id"]!=session.get("oauth_sid"):
-            raise Rejected("Invalid or expired Instagram authorisation state.",400)
-        c.execute("DELETE FROM oauth_states WHERE state=?",(state,))
-    code=request.args.get("code")
-    if not code:
-        raise Rejected("Instagram account authorisation was declined.",400)
-    method=graph.login_method()
-    records=graph.exchange_unified(code)
-    with db(True) as c:
-        for profile,external,scopes,token,expiry in records:
-            handle=profile["username"]
-            existing=one(c,"SELECT id FROM accounts WHERE environment='live' AND external_id=?",(external,))
-            if not existing:
-                existing=one(c,"SELECT id FROM accounts WHERE environment='live' AND handle=? COLLATE NOCASE",(handle,))
-            aid=existing["id"] if existing else uid("ig")
-            status="Ready" if graph.UNIFIED_SCOPE in scopes else "Review"
-            c.execute("""INSERT INTO accounts(id,environment,handle,name,market,category,language,followers,reach,fee,status,kind,external_id)
-                         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET
-                         handle=excluded.handle,name=excluded.name,status=excluded.status,external_id=excluded.external_id,
-                         followers=COALESCE(?,accounts.followers)""",
-                      (aid,"live",handle,handle,"Unspecified","Professional","Unspecified",profile.get("followers_count",0),0,0,status,"Professional",external,profile.get("followers_count")))
-            c.execute("""INSERT INTO connections(account_id,token,scopes,expires,login_method,business_id,config_id) VALUES (?,?,?,?,?,?,?)
-                         ON CONFLICT(account_id) DO UPDATE SET token=excluded.token,scopes=excluded.scopes,expires=excluded.expires,
-                         login_method=excluded.login_method,business_id=excluded.business_id,config_id=excluded.config_id,session=NULL,refresh_error=NULL,refresh_after=NULL""",
-                      (aid,token,dump(scopes),expiry,method,profile.get("business_id"),profile.get("config_id")))
-        emit(c,"integration",f"Authorised Instagram accounts connected · {len(records)}")
-    return redirect("/#/integrations")
-
-@app.route(API+"/integrations/instagram/password",methods=["POST"])
-def connect_password():
-    if graph.enabled():abort(404)
-    data=body()
-    username=data.get("username"); password=data.get("password")
-    if not isinstance(username,str) or not isinstance(password,str):
-        raise Rejected("Provide the account username and password.",400)
-    verification=data.get("verification_code") if isinstance(data.get("verification_code"),str) else ""
-    aid=tokens.connect_password(username,password,verification)
-    with db() as c:
-        account=one(c,"SELECT id,handle,status FROM accounts WHERE id=?",(aid,))
-    return {"account":account},201
-
-@app.post(API+"/integrations/instagram/browser")
-def browser_signin_start():
-    if graph.enabled() or browser_runtime.remote():abort(404)
-    body()
-    if not meta.configured():
-        raise Rejected("Set META_TOKEN_KEY (a Fernet key) in the server environment first.")
-    from .igbrowser import signin
-    return {"token":signin.start()},202
-
-@app.get(API+"/integrations/instagram/browser/<token>")
-def browser_signin_status(token):
-    from .igbrowser import signin
-    status=signin.read_status(token)
-    if not status:
-        abort(404)
-    return {key:status.get(key) for key in ("state","handle","account_id","error","signed_in")}
-
-@app.post(API+"/integrations/instagram/test")
-def check_connection():
-    data=body()
-    aid=short(data,"account_id",100,required=True)
-    with db() as c:
-        account=pick(c,"accounts",aid)
-        conn=one(c,"SELECT * FROM connections WHERE account_id=?",(aid,))
-    if not conn or not conn["token"]:
-        raise Rejected("Connect the account first.")
-    profile=meta.account_profile(account,conn)
-    return {"ok":True,"username":profile.get("username")}
-
-from .studio import claude as studio_claude, routes as studio_routes, tokens  # noqa: E402
+from .studio import claude as studio_claude, routes as studio_routes
 studio_routes.register(app,API,body,short,campaign_input)
 browserless.register(app,API,body)
-if os.getenv('RELAY_EMBEDDED_DISPLAY')=='1':
-    from . import viewer
-    viewer.register(app,API)
+
 
 @app.get("/")
 @app.get("/<path:path>")
@@ -957,7 +792,7 @@ def frontend(path=""):
     return send_from_directory(DIST,"index.html")
 
 def create_app():
-    if os.getenv("RELAY_REQUIRE_AUTH")=="1" or os.getenv("META_TOKEN_KEY") or os.getenv("META_LIVE_ENABLED")=="1":
+    if os.getenv("RELAY_REQUIRE_AUTH")=="1" or os.getenv("BROWSERLESS_TOKEN") or os.getenv("META_TOKEN_KEY") or os.getenv("META_LIVE_ENABLED")=="1":
         if not os.getenv("RELAY_ACCESS_PASSWORD") or len(os.getenv("RELAY_SESSION_KEY",""))<32 or os.getenv("RELAY_SECURE_COOKIE")!="1":
             raise RuntimeError("Instagram setup requires RELAY_ACCESS_PASSWORD, a stable RELAY_SESSION_KEY (32+ characters), and RELAY_SECURE_COOKIE=1.")
     seed()

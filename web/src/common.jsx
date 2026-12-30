@@ -43,11 +43,12 @@ export function Logo({size=23}) {
   return <img src="/relay.svg" width={size} height={size} alt=""/>;
 }
 export const NAV=[
-  ['WORKSPACE', [
-    ['overview','Overview',LayoutGrid],['campaigns','Campaigns',Radio],['studio','Content Studio',Sparkles],['engagement','Engagement',MessageCircle],['network','Distribution Network',Network],['creative','Creative Studio',FileImage],['audiences','Audience Intelligence',Globe],['execution','Execution Monitor',Activity],['analytics','Analytics',ChartNoAxesCombined],
+  ['WORKSPACE',[
+    ['overview','Overview',LayoutGrid],['network','Accounts',Network],['campaigns','Campaigns',Radio],
+    ['studio','Content Studio',Sparkles],['creative','Media Library',FileImage],['engagement','Engagement',MessageCircle],
+    ['execution','Schedule',CalendarDays],['approvals','Approvals',ShieldCheck],['analytics','Analytics',ChartNoAxesCombined]
   ]],
-  ['INTELLIGENCE',[['orchestrator','Orchestrator',GitFork],['agents','Agent Activity',AudioLines],['memory','Knowledge & Memory',Box]]],
-  ['MANAGEMENT',[['brands','Brands',Hexagon],['approvals','Approvals',ShieldCheck],['integrations','Integrations',Zap],['settings','Settings',Settings2]]]
+  ['MANAGEMENT',[['settings','Settings',Settings2]]]
 ];
 const compactFormat=new Intl.NumberFormat('en',{notation:'compact',maximumFractionDigits:2});
 export const compact=n=>n==null?'—':compactFormat.format(n);

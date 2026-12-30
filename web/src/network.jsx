@@ -1,3 +1,4 @@
+import {CloudProfiles,VoiceForm} from './cloud-profiles.jsx';
 import React,{useMemo,useRef,useState} from 'react';
 import { ArrowUpRight, Boxes, CircleHelp, Globe, List, Maximize, Minus, Network as NetworkIcon, Plus, Users } from 'lucide-react';
 import { api, Badge, BrandIcon, Button, DataTable, Definition, Drawer, Empty, Field, go, Load, Modal, money, number, PageHead, Pager, Panel, SearchBox, Tabs, url, useData } from './common.jsx';
@@ -12,24 +13,25 @@ export default function Network({env,refresh,invalidate,toast,subroute,onAccount
   const filtered=data.filter(a=>(!groupMembers||groupMembers.includes(a.id))&&(!status||a.status===status)&&(!market||a.market===market)&&[a.name,a.handle,a.market,a.category,a.language].join(' ').toLowerCase().includes(query.toLowerCase()));
   function toggle(id){setSelected(prev=>prev.includes(id)?prev.filter(a=>a!==id):[...prev,id]);}
   return <>
-    <PageHead title="Distribution network" description={number(data.length)+' '+(env==='simulation'?'fictional':'authorised')+' creator, publication and brand accounts.'} actions={env==='live'&&<Button icon={Plus} tone="primary" onClick={()=>go('/integrations')}>Connect account</Button>}/>
-    <Tabs values={['Accounts','Topology','Creator groups']} value={view} onChange={setView}/>
+    <PageHead title="Accounts" description={data.length+(env==='simulation'?' sandbox accounts':' Instagram accounts in Relay')}/>
+    {env==='live'&&<CloudProfiles accounts={data} invalidate={invalidate}/>}
+    <Tabs values={['Accounts','Account groups','Advanced topology']} value={view} onChange={setView}/>
     {view==='Accounts'&&<Panel>
       <div className="toolbar"><SearchBox value={query} onChange={v=>{setQuery(v);setPage(1);}} placeholder="Search accounts…"/>
       <select aria-label="Primary market" value={market} onChange={e=>{setMarket(e.target.value);setPage(1);}}><option value="">All markets</option>{MARKETS.map(m=><option key={m}>{m}</option>)}</select>
-      <select aria-label="Creator group" value={groupFilter} onChange={e=>{setGroupFilter(e.target.value);setPage(1);}}><option value="">All groups</option>{groups.map(g=><option key={g.id} value={g.id}>{g.name}</option>)}</select>
+      <select aria-label="Account group" value={groupFilter} onChange={e=>{setGroupFilter(e.target.value);setPage(1);}}><option value="">All groups</option>{groups.map(g=><option key={g.id} value={g.id}>{g.name}</option>)}</select>
       <select aria-label="Account status" value={status} onChange={e=>{setStatus(e.target.value);setPage(1);}}><option value="">All connection states</option>{['Ready','Review','Expired','Disconnected'].map(s=><option key={s}>{s}</option>)}</select>
       {selected.length>0&&<Button icon={Plus} onClick={()=>setAdding(true)}>Group {selected.length} accounts</Button>}</div>
       <AccountsTable items={filtered.slice((page-1)*12,page*12)} selected={selected} toggle={toggle} onAccount={onAccount}/>
       <Pager page={page} setPage={setPage} total={filtered.length}/>
     </Panel>}
-    {view==='Topology'&&<Topology data={data} env={env} campaigns={campaigns} refresh={refresh} onAccount={onAccount} onAsset={onAsset} onJob={onJob}/>}
-    {view==='Creator groups'&&<Panel title="Creator groups" subtitle="Organise accounts by market, category or campaign fit">{groups.length?<DataTable columns={['Group','Members','']} >{groups.map(g=><tr key={g.id} className="click-row" onClick={()=>{setQuery('');setGroupFilter(g.id);setMarket('');setStatus('');setPage(1);setView('Accounts');}}><td><div className="identity"><span className="event-icon"><Boxes size={16}/></span><strong>{g.name}</strong></div></td><td className="mono">{g.count}</td><td><ArrowUpRight size={15}/></td></tr>)}</DataTable>:<Empty icon={Users} title="No creator groups" text="Select accounts to create a group."/>}</Panel>}
-    {adding&&<Modal title="Create creator group" description={selected.length+' selected accounts'} onClose={()=>setAdding(false)}><form className="dialog-body form-grid" onSubmit={async e=>{e.preventDefault();try{await api(url('/account-groups',env),'POST',{name:new FormData(e.currentTarget).get('name'),account_ids:selected});setAdding(false);setSelected([]);setView('Creator groups');invalidate();toast('Creator group created.');}catch(err){toast(err.message,true);}}}><Field label="Group name"><input name="name" required autoFocus maxLength={100}/></Field><div className="dialog-actions"><Button type="button" onClick={()=>setAdding(false)}>Cancel</Button><Button type="submit" tone="primary">Create group</Button></div></form></Modal>}
+    {view==='Advanced topology'&&<Topology data={data} env={env} campaigns={campaigns} refresh={refresh} onAccount={onAccount} onAsset={onAsset} onJob={onJob}/>}
+    {view==='Account groups'&&<Panel title="Account groups" subtitle="Organise accounts by market, category or campaign fit">{groups.length?<DataTable columns={['Group','Members','']} >{groups.map(g=><tr key={g.id} className="click-row" onClick={()=>{setQuery('');setGroupFilter(g.id);setMarket('');setStatus('');setPage(1);setView('Accounts');}}><td><div className="identity"><span className="event-icon"><Boxes size={16}/></span><strong>{g.name}</strong></div></td><td className="mono">{g.count}</td><td><ArrowUpRight size={15}/></td></tr>)}</DataTable>:<Empty icon={Users} title="No account groups" text="Select accounts to create a group."/>}</Panel>}
+    {adding&&<Modal title="Create account group" description={selected.length+' selected accounts'} onClose={()=>setAdding(false)}><form className="dialog-body form-grid" onSubmit={async e=>{e.preventDefault();try{await api(url('/account-groups',env),'POST',{name:new FormData(e.currentTarget).get('name'),account_ids:selected});setAdding(false);setSelected([]);setView('Account groups');invalidate();toast('Account group created.');}catch(err){toast(err.message,true);}}}><Field label="Group name"><input name="name" required autoFocus maxLength={100}/></Field><div className="dialog-actions"><Button type="button" onClick={()=>setAdding(false)}>Cancel</Button><Button type="submit" tone="primary">Create group</Button></div></form></Modal>}
   </>;
 }
 function AccountsTable({items,selected,toggle,onAccount}){
-  if(!items.length)return <Empty icon={Users} title="No matching accounts" text="Adjust the filters or connect an eligible account."/>;
+  if(!items.length)return <Empty icon={Users} title="No matching accounts" text="Adjust filters or sync and verify a Browserless profile in Live."/>;
   return <DataTable columns={[' ','Account','Type','Category','Market','Followers','Observed reach','Connection']}>{items.map(a=><tr key={a.id} className="click-row" onClick={()=>onAccount(a.id)}>
     <td><input aria-label={'Select '+a.name} type="checkbox" checked={selected.includes(a.id)} onClick={e=>e.stopPropagation()} onChange={()=>toggle(a.id)}/></td>
     <td><button className="identity text-link" onClick={e=>{e.stopPropagation();onAccount(a.id);}}><BrandIcon brand={a.name}/><span><strong>{a.name}</strong><small>@{a.handle}</small></span></button></td>
@@ -45,10 +47,18 @@ export function AccountInspector({id,close,toast,refresh,invalidate}){
   return <Drawer title={data?.name||'Account'} subtitle={data?'@'+data.handle:''} onClose={close}>
     {!data?<Load error={error}/>:<>
       <div className="profile-banner"><BrandIcon brand={data.name} size={58}/><div><strong>{data.name}</strong><p>@{data.handle}</p></div><Badge>{data.status}</Badge></div>
-      <Definition entries={[[ 'Platform',data.platform],['Account type',data.kind],['Environment',data.environment],['Market',data.market],['Language',data.language],['Category',data.category],['Followers',number(data.followers)],['Observed reach',data.environment==='simulation'?number(data.reach):'Unavailable'],['Creator fee (INR)',data.environment==='simulation'?money(data.fee):'Manual terms'],['Supported formats',data.environment==='simulation'?'Image and video':'JPEG image'],['Connection status',data.environment==='simulation'?'Simulation':'Password-connected (instagrapi)']]}/>
+      <Definition entries={[[ 'Platform',data.platform],['Account type',data.kind],['Environment',data.environment],['Market',data.market],['Language',data.language],['Category',data.category],['Followers',number(data.followers)],['Observed reach',data.environment==='simulation'?number(data.reach):'Unavailable'],['Creator fee (INR)',data.environment==='simulation'?money(data.fee):'Manual terms'],['Supported formats',data.environment==='simulation'?'Image and video':'JPEG photo or MP4 reel'],['Browserless profile',data.environment==='simulation'?'Simulation':data.cloud_name||'No verified profile']]}/>
       <h3>Campaign participation</h3>
       <div className="stack">{data.assignments.map(c=><button className="item-button" key={c.id} onClick={()=>{close();go('/campaigns/'+c.id);}}><span>{c.name}</span><Badge>{c.state}</Badge></button>)}{!data.assignments.length&&<p className="muted">No campaigns linked.</p>}</div>
-      {data.environment==='live'&&<div className="inline"><Button onClick={()=>action('sync')}>Sync profile</Button><Button tone="danger" onClick={()=>action('disconnect')}>Disconnect</Button></div>}
+      {data.environment==='live'&&<>
+        {data.refresh_error&&<p className="notice warning">{data.refresh_error}</p>}
+        {data.cloud_id&&data.refreshed&&<p>Last verified {new Date(data.refreshed).toLocaleString()}</p>}
+        <div className="inline">
+          {data.cloud_id&&<Button onClick={async()=>{try{await api('/browserless/verify','POST',{id:data.cloud_id});toast('Account verified.');}catch(e){toast(e.message);}finally{invalidate();}}}>Verify session</Button>}
+          {data.status!=='Disconnected'&&<Button tone="danger" onClick={()=>{if(window.confirm('Disconnect from Relay? Your Browserless profile will stay saved.'))action('disconnect');}}>Disconnect</Button>}
+        </div>
+        {data.status==='Ready'&&<VoiceForm account={data} invalidate={invalidate} toast={toast}/>}
+      </>}
     </>}
   </Drawer>;
 }

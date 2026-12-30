@@ -1,3 +1,5 @@
+> Historical development notes. For the current setup, see [Accounts](docs/instagram.md).
+
 # Progress: Relay × Insta-orchestrator fusion
 
 _Last updated: 2026-12-05_

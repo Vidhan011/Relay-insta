@@ -17,10 +17,9 @@ from .platforms import Platform
 
 ROUTES = [
     ("overview", "Operations overview"), ("campaigns", "Campaigns"), ("studio", "Content Studio"),
-    ("engagement", "Engagement"), ("network", "Distribution Network"), ("creative", "Creative Studio"),
-    ("audiences", "Audience Intelligence"), ("execution", "Execution Monitor"), ("analytics", "Analytics"),
-    ("orchestrator", "Orchestrator"), ("agents", "Agent Activity"), ("memory", "Knowledge & Memory"),
-    ("brands", "Brands"), ("approvals", "Approvals"), ("integrations", "Integrations"), ("settings", "Settings"),
+    ("engagement", "Engagement"), ("network", "Accounts"), ("creative", "Media Library"),
+    ("execution", "Schedule"), ("analytics", "Analytics"),
+    ("approvals", "Approvals"), ("settings", "Settings"),
 ]
 WORKER_TIMEOUT = 45_000  # simulated publishing runs in the worker; poll intervals are a few seconds
 
@@ -45,8 +44,6 @@ class Ctx:
         if menu.is_visible():
             menu.click()
         link = self.page.locator(f'nav[aria-label="Workspace navigation"] a[href="#/{route}"]')
-        if not link.is_visible():
-            self.page.locator(".nav-more summary").click()
         link.click()
 
     def api(self, method: str, path: str, body: dict | None = None) -> dict:
