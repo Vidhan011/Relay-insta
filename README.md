@@ -109,4 +109,6 @@ Open Integrations → Remote browser → Test controls to check typing and click
 
 Browserless hosts the browser and handles login input. Relay saves only encrypted Instagram cookies under the account profile and restores them in a fresh browser for later jobs. Treat live viewer links as credentials. One interactive viewer runs at a time. The free-tier configuration allows 90 seconds for interaction and 120 seconds per browser, including navigation and verification. Longer AI jobs may time out. Check Instagram before retrying any uncertain publish.
 
+Alternatively, import already signed-in profiles with the Browserless CLI, named after the account's handle, and Relay reuses them as cloud profiles — see [docs/instagram.md](docs/instagram.md).
+
 For local Chromium only, set `RELAY_BROWSER_BACKEND=chromium` and install Chromium with `python -m playwright install chromium` outside Docker. The console E2E suite uses its own Playwright browsers.

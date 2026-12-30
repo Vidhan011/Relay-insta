@@ -51,6 +51,40 @@ How actions run for browser accounts (`relay/igbrowser/`):
 
 If Instagram signs the account out or asks for a check, actions fail with a "sign in again" message. Click **Sign in with browser** again; it replaces the saved profile.
 
+## Browserless cloud browser
+
+Instead of running a local Chromium profile, RELAY can drive a managed cloud browser on
+[Browserless](https://browserless.io) that reuses the same signed-in Instagram state. This keeps the
+browser off the machine running RELAY and lets many accounts share one cloud fleet.
+
+1. Sign each account in locally first (the **Sign in with browser** flow above), so a signed-in profile
+   exists under `data/browser_profiles/<instagram user id>/`.
+2. Import each profile into Browserless with the CLI, naming the cloud profile after the account's
+   Instagram handle (RELAY looks the profile up by handle):
+
+   ```sh
+   npm install -g @browserless.io/cli
+   printf '%s\n' "$BROWSERLESS_TOKEN" | browserless auth login
+   browserless profile sources add --name ig-<user id> --path /usr/bin/google-chrome \
+     --user-data-dir data/browser_profiles/<user id>
+   browserless profile upload --browser ig-<user id> --profile Default \
+     --name <handle> --only-domain instagram.com --accept-terms
+   ```
+
+3. In the server `.env`, set `RELAY_BROWSER_BACKEND=browserless`, `BROWSERLESS_TOKEN` and (optionally)
+   `BROWSERLESS_ENDPOINT` (defaults to `wss://production-sfo.browserless.io`). Restart RELAY.
+
+Reads and writes then run in the cloud browser with the imported profile. The local profile directory
+remains the account's lock and record, and **sign-in is still local**: the visible sign-in window always
+opens on the machine running RELAY, so re-import the profile after re-signing an account. Publishing a
+photo or reel uploads the media file through the browser, so verify that path against your Browserless
+plan before relying on it in production.
+
+Browserless sessions have a per-plan maximum length (2 minutes on the current plan). RELAY sets the
+session timeout from `BROWSERLESS_TIMEOUT_MS` (default 120000). The Claude computer-use agent can take
+longer than that for a publish, so a longer-session plan is required for reliable Claude-driven writes;
+deterministic reads and short writes fit within the default.
+
 ## Upgrading from the old Meta login
 
 Accounts connected with the removed Meta OAuth login hold an OAuth token, not a password.

@@ -93,3 +93,41 @@ class BrowserRuntimeTests(unittest.TestCase):
         ctx.add_cookies.assert_called_once_with(cookies)
         browser.close.assert_called_once()
         self.launch.assert_not_called()
+
+    def test_browserless_backend(self):
+        os.environ["RELAY_BROWSER_BACKEND"] = "browserless"
+        os.environ["BROWSERLESS_TOKEN"] = "tok-123"
+        with patch("playwright.sync_api.sync_playwright") as sync:
+            pw = sync.return_value.__enter__.return_value
+            browser = pw.chromium.connect_over_cdp.return_value
+            with persistent_context(self.home / "61608217401", profile_name="thatldragoguy",
+                                    viewport={"width": 1280, "height": 800}):
+                pass
+            url = pw.chromium.connect_over_cdp.call_args.args[0]
+            self.assertTrue(url.startswith("wss://production-sfo.browserless.io?"))
+            self.assertIn("token=tok-123", url)
+            self.assertIn("profile=thatldragoguy", url)
+            self.assertIn("timeout=120000", url)
+            from urllib.parse import parse_qs, unquote
+            launch = unquote(parse_qs(url.split("?", 1)[1])["launch"][0])
+            self.assertIn('"defaultViewport"', launch)
+            self.assertIn('"width": 1280', launch)
+            self.assertIn('"height": 800', launch)
+            browser.close.assert_called_once()
+            sync.return_value.__exit__.assert_called_once()
+        self.launch.assert_not_called()
+
+    def test_browserless_requires_token(self):
+        os.environ["RELAY_BROWSER_BACKEND"] = "browserless"
+        os.environ.pop("BROWSERLESS_TOKEN", None)
+        with self.assertRaisesRegex(ProviderError, "BROWSERLESS_TOKEN"):
+            with persistent_context(self.home / "61608217401", profile_name="thatldragoguy"):
+                self.fail()
+
+    def test_signin_forces_local_backend(self):
+        os.environ["RELAY_BROWSER_BACKEND"] = "browserless"
+        os.environ["BROWSERLESS_TOKEN"] = "tok-123"
+        with profile.launch(self.home, show=True):
+            pass
+        self.launch.assert_called_once()
+        self.connect.assert_not_called()

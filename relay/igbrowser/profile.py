@@ -7,7 +7,7 @@ import re
 import time
 from pathlib import Path
 
-from ..browser_runtime import persistent_context
+from ..browser_runtime import local_backend, persistent_context
 from .. import db as store
 from ..meta import ProviderError
 
@@ -57,7 +57,7 @@ def locked(key, timeout=180):
             fcntl.flock(handle, fcntl.LOCK_UN)
 
 
-def launch(path, *, show=None):
+def launch(path, *, show=None, profile_name=None):
     path.mkdir(parents=True, exist_ok=True, mode=0o700)
     extra = {}
     if show and os.getenv("RELAY_EMBEDDED_DISPLAY")=="1" and os.getenv("RELAY_DATA","").startswith("/tmp/relay-display-"):
@@ -66,18 +66,21 @@ def launch(path, *, show=None):
     if record:  # opt-in screen recording of the automation browser, e.g. for demos
         Path(record).mkdir(parents=True, exist_ok=True)
         extra.update(record_video_dir=record, record_video_size=VIEWPORT)
+    # A visible sign-in window is always local: a human types into it.
+    backend = local_backend() if show else None
     return persistent_context(
-        str(path), headless=headless() if show is None else not show,
+        str(path), backend=backend, profile_name=profile_name,
+        headless=headless() if show is None else not show,
         viewport=VIEWPORT, device_scale_factor=1, locale="en-US", **extra)
 
 
 @contextlib.contextmanager
-def session(key, expected_user_id=None):
+def session(key, expected_user_id=None, profile_name=None):
     """A signed-in page for the profile: yields (context, page)."""
     path = profile_dir(key)
     if not path.is_dir():
         raise ProviderError(REAUTH)
-    with locked(key), launch(path) as ctx:
+    with locked(key), launch(path, profile_name=profile_name) as ctx:
         page = ctx.pages[0] if ctx.pages else ctx.new_page()
         page.goto(HOME, wait_until="domcontentloaded", timeout=45_000)
         ensure_signed_in(ctx, page, expected_user_id)

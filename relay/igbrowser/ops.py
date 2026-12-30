@@ -35,7 +35,7 @@ def profile_key(connection):
 
 
 def _open(account, connection):
-    return session(profile_key(connection), account.get("external_id"))
+    return session(profile_key(connection), account.get("external_id"), profile_name=account.get("handle"))
 
 
 def pk_to_shortcode(pk):
