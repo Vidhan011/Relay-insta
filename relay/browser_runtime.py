@@ -1,6 +1,7 @@
 """Connect Playwright to an explicitly selected Browserless profile."""
 import json
 import os
+import re
 from contextlib import contextmanager, suppress
 from urllib.parse import quote, urlsplit
 
@@ -8,6 +9,19 @@ from .meta import BrowserCapacity, ProviderError
 
 BROWSERLESS_DEFAULT_ENDPOINT = "wss://production-sfo.browserless.io"
 DEFAULT_VIEWPORT = {"width": 1280, "height": 800}
+
+
+def _rejection(exc, profile_name):
+    """Browserless's own reason when it refused the request, with secrets removed; None for outages."""
+    text = str(exc).split("Call log")[0]
+    status = re.search(r"\b(400|401|403|404) [A-Z][^\n]*", text)
+    if not status:
+        return None
+    detail = next((line.strip() for line in text[status.end():].split("\n") if line.strip()), "")
+    for secret in (os.getenv("BROWSERLESS_TOKEN", "").strip(), profile_name):
+        if secret:
+            detail = detail.replace(secret, "***").replace(quote(secret, safe=""), "***")
+    return f"Browserless rejected the request (HTTP {status[1]}). {detail[:200]}".strip()
 
 
 def endpoint():
@@ -51,7 +65,11 @@ def persistent_context(profile_name):
             reason = str(exc).lower()
             if any(code in reason for code in (" 429", "token limit", "concurrency limit", "too many requests")):
                 raise BrowserCapacity() from None
-            raise ProviderError("Browserless connection failed. Check the token, profile and quota.") from None
+            rejected = _rejection(exc, profile_name)
+            if rejected:  # Retrying the same request cannot succeed.
+                raise ProviderError(rejected) from None
+            raise ProviderError("Browserless connection failed. Check the token, profile and quota.",
+                                transient=True) from None
         try:
             if not browser.contexts:
                 raise ProviderError("Browserless did not return a profile context.")

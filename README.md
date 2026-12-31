@@ -59,7 +59,7 @@ Use [`.env.example`](.env.example) as a template for a private `.env` file. Rest
 
 ### Content Studio and engagement
 
-Set `OP_API_KEY` to your OpenRouter key. Relay sends drafts, planning prompts and browser action screenshots through OpenRouter to Claude Sonnet 5.6. Use `RELAY_CLAUDE_MODEL` to override the model. Open **Content Studio** to draft a series of posts for an account you own. Each voice profile defines the persona, audience, hashtag groups and brand keywords.
+Set `OP_API_KEY` to your OpenRouter key. Relay sends drafts and planning prompts through OpenRouter to Claude Sonnet 5.6, and browser action screenshots to Claude Haiku 5.5. Use `RELAY_CLAUDE_MODEL` and `RELAY_BROWSER_MODEL` to override them. Open **Content Studio** to draft a series of posts for an account you own. Each voice profile defines the persona, audience, hashtag groups and brand keywords.
 
 1. Open a verified account in Accounts. Enter its topic, audience and writing style and choose **Save voice**. Content Studio also accepts bulk voice imports from `accounts.yaml`. Use **Publishes as** to select a simulation account for a dry run.
 2. Select **Draft next post**. The worker asks Claude to plan the series and draft the next post. Open the draft when it appears in the table.

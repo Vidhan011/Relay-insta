@@ -3,6 +3,14 @@ from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 
+CAPTION_LIMIT=2200
+
+def publication_caption(asset):
+    lines=[asset["caption"]]
+    if asset["disclosure_mode"]=="required":
+        lines.append(asset["disclosure"])
+    return "\n\n".join(line for line in lines if line)
+
 def editorial(cp):
     return cp["options"].get("publication_type")=="unpaid_editorial"
 
@@ -28,6 +36,9 @@ def asset_issues(asset, cp, scheduled):
         issues.append("Review and approve this creative.")
     if not asset["media_type"].startswith(("image/","video/")):
         issues.append("Attach a publishable image or video. This file is a reference document.")
+    length=len(publication_caption(asset).replace("\r\n","\n"))
+    if length>CAPTION_LIMIT:
+        issues.append(f"Shorten the caption: with the disclosure it is {length:,} characters and Instagram allows 2,200.")
     if editorial(cp):
         if asset["rights_basis"]!="owned":
             issues.append("Set Usage rights to Owned media · perpetual in Edit rights & disclosure. This editorial publication type requires owned media.")

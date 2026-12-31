@@ -339,14 +339,7 @@ def comment_by_link(account_id, url, data):
         if issue:
             raise Rejected(issue)
         conn = _connection(c, account)
-    media_id, link, caption, owner = meta.media_info_by_url(account, conn, url)
-    owner = (owner or "").strip().lstrip("@").casefold()
-    if owner:
-        with db() as c:
-            clash = rows(c, "SELECT handle FROM accounts WHERE environment='live' AND lower(handle)=?", (owner,))
-        if clash and clash[0]["handle"].casefold() != (account["handle"] or "").casefold():
-            raise Rejected(f"That post belongs to @{owner}, another account connected in this workspace. "
-                           "Comment from that account instead of this one.", 409)
+    media_id, link, caption, _ = meta.media_info_by_url(account, conn, url)
     with db(True) as c:
         c.execute("""INSERT INTO engagement_posts(id,account_id,media_id,owned,caption,permalink,created)
                      VALUES (?,?,?,0,?,?,?) ON CONFLICT(account_id,media_id) DO NOTHING""",

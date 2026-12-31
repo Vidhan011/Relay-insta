@@ -46,15 +46,19 @@ export function Execution({env,refresh,invalidate,toast,onJob}){
 
 export function JobInspector({id,close,refresh,invalidate,toast}){
   const {data,error}=useData('/jobs/'+id,refresh,900);
-  const [retry,setRetry]=useState(false),[confirmation,setConfirmation]=useState(''),[busy,setBusy]=useState(false);
+  const [retry,setRetry]=useState(false),[checked,setChecked]=useState(false),[confirmation,setConfirmation]=useState(''),[busy,setBusy]=useState(false);
   async function action(value,payload={}){
     setBusy(true);
-    try{await api('/jobs/'+id+'/'+value,'POST',payload);invalidate();setRetry(false);toast(value==='retry'?'Job queued for manual retry.':'Job updated.');}
+    try{await api('/jobs/'+id+'/'+value,'POST',payload);invalidate();setRetry(false);setChecked(false);toast(value==='retry'?'Job queued for manual retry.':value==='not-posted'?'Marked as not posted.':'Job updated.');}
     catch(err){toast(err.message,true);}finally{setBusy(false);}
   }
   return <Drawer title="Publication job" subtitle={id} onClose={close}>{!data?<Load error={error}/>:<>
     <Badge>{data.state}</Badge><Definition entries={[[ 'Campaign',<a href={'#/campaigns/'+data.campaign_id+'/Execution'} onClick={close}>{data.campaign_id}</a>],['Scheduled (IST)',date(data.due,{month:'short',day:'numeric',hour:'2-digit',minute:'2-digit'})],['Attempts',data.attempt],['External ID',data.external_id]]}/>
-    <div className="inline">{data.can_retry&&<Button icon={Play} disabled={busy} onClick={()=>{if(data.environment==='live'){setConfirmation('');setRetry(true);}else action('retry');}}>Retry job</Button>}{['Scheduled','Queued','Retry scheduled'].includes(data.state)&&<Button tone="danger" icon={CircleStop} disabled={busy} onClick={()=>action('cancel')}>Cancel job</Button>}</div>
+    <div className="inline">{data.can_retry&&<Button icon={Play} disabled={busy} onClick={()=>{if(data.environment==='live'){setConfirmation('');setRetry(true);}else action('retry');}}>Retry job</Button>}{['Scheduled','Queued','Retry scheduled'].includes(data.state)&&<Button tone="danger" icon={CircleStop} disabled={busy} onClick={()=>action('cancel')}>Cancel job</Button>}{data.can_mark_not_posted&&<Button disabled={busy} onClick={()=>setChecked(true)}>It was not posted</Button>}</div>
+    {data.state==='Failed'&&data.environment==='live'&&!data.publish_started&&!data.can_retry&&<p className="muted">Retry needs a running or failed campaign. Resume it if it is paused.</p>}
+    {checked&&<Modal title="Confirm it was not posted" description="Open the account on Instagram first. Retrying a post that is already there publishes it twice." onClose={()=>setChecked(false)}>
+      <div className="dialog-body dialog-actions"><Button type="button" onClick={()=>setChecked(false)}>Go back</Button><Button tone="danger" disabled={busy} onClick={()=>action('not-posted',{confirm:'NOT POSTED'})}>I checked, it is not there</Button></div>
+    </Modal>}
     {retry&&<Modal title="Retry live publication" description="This will queue the approved post for Instagram." onClose={()=>setRetry(false)}>
       <form className="dialog-body form-grid" onSubmit={event=>{event.preventDefault();action('retry',{confirm:confirmation});}}>
         <Field label="Type PUBLISH LIVE to confirm"><input autoFocus value={confirmation} onChange={e=>setConfirmation(e.target.value)}/></Field>

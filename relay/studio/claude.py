@@ -12,6 +12,8 @@ import re
 import anthropic
 
 MODEL = os.getenv("RELAY_CLAUDE_MODEL", "anthropic/claude-sonnet-5.6")
+# Browser steps are many short calls, so they use a faster model than drafting.
+BROWSER_MODEL = os.getenv("RELAY_BROWSER_MODEL", "anthropic/claude-haiku-5.5")
 OPENROUTER_URL = "https://openrouter.ai/api"
 _client = None
 

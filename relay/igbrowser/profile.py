@@ -4,7 +4,7 @@ import fcntl
 import re
 import time
 
-from ..browser_runtime import persistent_context
+from ..browser_runtime import DEFAULT_VIEWPORT, persistent_context
 from .. import db as store
 from ..meta import ProviderError
 
@@ -46,9 +46,12 @@ def locked(key, timeout=180):
 def session(key, expected_user_id=None, *, profile_name):
     with locked(key), persistent_context(profile_name) as ctx:
         page = ctx.pages[0] if ctx.pages else ctx.new_page()
+        # A saved profile ignores the launch viewport and opens at its own size. Claude's
+        # click coordinates and Instagram's sidebar layout both depend on this one.
+        page.set_viewport_size(DEFAULT_VIEWPORT)
         response = page.goto(HOME, wait_until="domcontentloaded", timeout=45_000)
         if not page.url.startswith(HOME) or (response and response.status >= 400):
-            raise ProviderError("Instagram is unavailable. Check the session in Browserless.")
+            raise ProviderError("Instagram is unavailable. Check the session in Browserless.", transient=True)
         ensure_signed_in(ctx, page, expected_user_id)
         yield ctx, page
 

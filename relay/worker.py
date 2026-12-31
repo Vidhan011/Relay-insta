@@ -5,7 +5,7 @@ import os
 import threading
 import time
 
-from . import meta
+from . import meta, timing
 from .db import MEDIA, db, dump, emit, load, migrate, one, rows, set_setting, setting, stamp
 from .seed import seed
 from .studio import claude, content, engagement
@@ -89,8 +89,8 @@ def tick():
                 else:
                     live=(job,account,asset,one(c,"SELECT * FROM connections WHERE account_id=?",(account["id"],)))
     if live:
-        with keep_alive(live[0]):
-            perform_live(*live)
+        with keep_alive(live[0]), timing.collect() as timings:
+            perform_live(*live, timings)
     if advisory and claude.available():
         rid,cp,plan=advisory
         with keep_alive():
@@ -101,13 +101,14 @@ def tick():
                 c.execute("UPDATE runs SET output=? WHERE id=? AND status IN ('Completed','Blocked')",(dump(plan),rid))
 
 
-def perform_live(job,account,asset,connection):
+def perform_live(job,account,asset,connection,timings):
     external=job["external_id"]
     publish_started=bool(job["publish_started"])
     diagnostics={}
     interrupted=False
     confirmed_before_publish=False
     stage="configuration"
+    started=time.monotonic()
     try:
         if not meta.configured() or os.getenv("META_LIVE_ENABLED")!="1":
             raise meta.ProviderError("Live publishing is disabled.")
@@ -146,7 +147,8 @@ def perform_live(job,account,asset,connection):
     except meta.BeforePublish as error:
         confirmed_before_publish=not external
         stage=error.stage
-        result=("Unknown outcome" if external else "Failed",external,str(error),{})
+        retry="Retry scheduled" if error.transient else "Failed"
+        result=("Unknown outcome" if external else retry,external,str(error),{})
     except meta.ProviderError as error:
         diagnostics["provider"]=error.diagnostics
         if error.uncertain or (publish_started and not external):
@@ -160,6 +162,8 @@ def perform_live(job,account,asset,connection):
         result=("Unknown outcome" if publish_started or external else "Failed",external,str(error),{})
     except (ValueError,KeyError,TypeError,ImportError):
         result=("Unknown outcome" if publish_started or external else "Failed",external,"Live integration configuration or credential is invalid.",{})
+    timings["total"]=round(time.monotonic()-started,2)
+    LOG.info("Publish timings job=%s status=%s %s",job["id"],result[0],timings)
     with db(True) as c:
         if interrupted:
             pause_interrupted(c, job)
@@ -167,7 +171,7 @@ def perform_live(job,account,asset,connection):
             # Clear the claim atomically with the failed attempt for a manual retry.
             c.execute("UPDATE jobs SET publish_started=0 WHERE id=? AND attempt=? AND state='Processing'",
                       (job["id"], job["attempt"]))
-        settle(c,job,*result,{"stage":stage,**diagnostics})
+        settle(c,job,*result,{"stage":stage,"timings":timings,**diagnostics})
 
 def studio_loop(stop):
     """Claude drafting and snapshot maintenance run beside publishing, so a slow model call never delays a due post."""

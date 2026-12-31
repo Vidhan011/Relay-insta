@@ -602,6 +602,10 @@ def live_retry_allowed(job,cp):
             and job["state"]=="Failed" and not job["publish_started"]
             and not job["external_id"])
 
+def not_posted_allowed(job,cp):
+    return (cp["environment"]=="live" and not cp["archived"]
+            and job["state"]=="Unknown outcome" and not job["external_id"])
+
 @app.get(API+"/jobs/<jid>")
 def job_detail(jid):
     with db() as c:
@@ -609,6 +613,7 @@ def job_detail(jid):
         cp=campaign(c,job["campaign_id"])
         job["environment"]=cp["environment"]
         job["can_retry"]=live_retry_allowed(job,cp) if cp["environment"]=="live" else job["state"]=="Failed" and cp["state"] in ("Failed","Running")
+        job["can_mark_not_posted"]=not_posted_allowed(job,cp)
         job["attempts"]=rows(c,"SELECT * FROM attempts WHERE job_id=? ORDER BY number DESC",(jid,))
         for attempt in job["attempts"]:
             attempt["diagnostics"]=load(attempt["diagnostics"]) if attempt["diagnostics"] else None
@@ -637,6 +642,14 @@ def job_action(jid,action):
                     raise Rejected("The publication must belong to the campaign’s approved plan.")
             c.execute("UPDATE campaigns SET state='Running' WHERE id=?",(cp["id"],))
             c.execute("UPDATE jobs SET state='Queued',due=?,updated=? WHERE id=?",(stamp(2),stamp(),jid))
+        elif action=="not-posted":
+            # A person looked at Instagram; this only unlocks the normal, separately confirmed retry.
+            if not not_posted_allowed(job,cp) or body().get("confirm")!="NOT POSTED":
+                raise Rejected("Check Instagram first. Only an unconfirmed live job can be marked as not posted.")
+            c.execute("UPDATE jobs SET state='Failed',publish_started=0,error=?,updated=? WHERE id=?",
+                      ("Marked as not posted after checking Instagram.",stamp(),jid))
+            emit(c,"job","Job marked as not posted",cp["id"],jid)
+            return pick(c,"jobs",jid)
         elif action=="cancel" and job["state"] in ("Queued","Scheduled","Retry scheduled"):
             c.execute("UPDATE jobs SET state='Cancelled',updated=? WHERE id=?",(stamp(),jid))
             finalize(c,cp["id"])

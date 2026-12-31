@@ -14,6 +14,7 @@ import time
 
 from playwright.sync_api import Error as PlaywrightError, TimeoutError as PlaywrightTimeout
 
+from .. import timing
 from ..meta import BeforePublish, BrowserInterrupted, ProviderError, cipher
 from . import agent
 from .profile import HOME, ensure_signed_in, media_pk, session, shortcode_from_url, shortcode_to_pk
@@ -276,6 +277,11 @@ def _attempt(action):
     return None
 
 
+def _plain(text):
+    """Web forms store CRLF; Claude can only type LF, and Instagram returns LF."""
+    return (text or "").replace("\r\n", "\n").replace("\r", "\n")
+
+
 def _comment_task(message, reply_to=None):
     approved = f"<approved_text>\n{message}\n</approved_text>"
     if reply_to:
@@ -291,6 +297,7 @@ def _comment_task(message, reply_to=None):
 
 def _comment(account, connection, media_id, message, comment_id=None):
     handle = account["handle"]
+    message = _plain(message)
     link = _permalink(_code_for(media_id))
     with _action_session(account, connection) as (ctx, page):
         harvest = Harvest(page)
@@ -343,7 +350,7 @@ def create_media(account, connection, path, caption, *, alt_text="", ai_generate
     if not os.path.isfile(path):
         raise ProviderError("The stored media file is missing from this server.")
     path = os.path.realpath(path)
-    caption = caption or ""
+    caption, alt_text = _plain(caption), _plain(alt_text)
     video = path.lower().endswith(".mp4")
     kind = "video (Instagram shares it as a reel)" if video else "photo post"
     steps = [f"Publish one new {kind} on this account.",
@@ -380,12 +387,13 @@ def create_media(account, connection, path, caption, *, alt_text="", ai_generate
     opened = time.monotonic()
     try:
         with _action_session(account, connection) as (ctx, page):
+            timing.add("browser_open", round(time.monotonic() - opened, 2))
             since = int(time.time())
             return _publish_once(ctx, page, account, path, caption, steps, allowed, since)
     except BrowserInterrupted as cause:
         elapsed = round(time.monotonic() - opened)
         if since is None:
-            raise BeforePublish(str(cause), "browser_setup") from None
+            raise BeforePublish(str(cause), "browser_setup", transient=True) from None
         check = "The profile check found no unique matching post."
         # Release the original session and account lock before a single read.
         # Never replay the upload or Share after an ambiguous disconnect.
@@ -402,6 +410,10 @@ def create_media(account, connection, path, caption, *, alt_text="", ai_generate
             check = "The profile check could not finish."
         raise BrowserInterrupted(f"{cause} Elapsed before recovery {elapsed}s. {check} "
                                  "Check Instagram before retrying.") from None
+    except ProviderError as error:
+        if since is None:  # The browser never opened, so Share was never reachable.
+            raise BeforePublish(str(error), "browser_setup", transient=error.transient) from None
+        raise
 
 
 def _publish_once(ctx, page, account, path, caption, steps, allowed, since):
@@ -414,8 +426,10 @@ def _publish_once(ctx, page, account, path, caption, steps, allowed, since):
         return None
     harvest = Harvest(page)
     try:
-        error = _attempt(lambda: agent.run(ctx, page, handle=account["handle"], task="\n".join(steps),
-                                           allowed_texts=allowed, upload=path, max_turns=50, time_limit=480))
+        with timing.span("agent"):
+            error = _attempt(lambda: agent.run(ctx, page, handle=account["handle"], task="\n".join(steps),
+                                               allowed_texts=allowed, upload=path, max_turns=50, time_limit=480,
+                                               effort="low"))
         if isinstance(error, BeforePublish):
             raise error
         if page.is_closed() is True:
@@ -425,11 +439,12 @@ def _publish_once(ctx, page, account, path, caption, steps, allowed, since):
     finally:
         harvest.close()
     tries = VERIFY_TRIES if (error is None or error.uncertain) else 0
-    for attempt in range(tries):
-        if found:
-            break
-        time.sleep(2 + attempt)
-        found = newest(_visit(page, f"{HOME}{account['handle']}/")[0])
+    with timing.span("confirm_post"):
+        for attempt in range(tries):
+            if found:
+                break
+            time.sleep(2 + attempt)
+            found = newest(_visit(page, f"{HOME}{account['handle']}/")[0])
     if found:
         return found
     if error is not None:

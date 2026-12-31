@@ -189,7 +189,7 @@ class EngagementTests(unittest.TestCase):
         self.assertTrue(failed["error"].startswith("Unknown outcome"))
         self.post(f"/engagement/items/{failed['id']}/approve", code=409)
 
-    def test_comment_by_link_refuses_another_connected_accounts_post(self):
+    def test_one_connected_account_can_comment_on_anothers_post(self):
         self.live_account()
         with store.db(True) as c:
             c.execute("""INSERT INTO accounts(id,environment,handle,name,market,category,language,followers,reach,fee,status,kind,external_id)
@@ -198,11 +198,13 @@ class EngagementTests(unittest.TestCase):
                       ("ig-two", meta.cipher().encrypt(b"tok2"), "[]", "9999-12-31T23:59:59+00:00", "browserless","alias2","key2"))
         with patch.object(meta, "list_media") as listing, patch.object(meta, "media_info_by_url",
                                                                        return_value=("9001", "https://www.instagram.com/syntx.dev/p/DQ6iBFLDaG_/", "caption", "syntx.dev")) as lookup:
-            resp = self.post("/engagement/comment-by-link", {"account_id": "ig-live", "url": "https://www.instagram.com/syntx.dev/p/DQ6iBFLDaG_/",
-                                                             "message": "Beautiful", "confirm": True}, 409)
-        self.assertIn("syntx.dev", resp["error"])
+            self.post("/engagement/comment-by-link", {"account_id": "ig-live", "url": "https://www.instagram.com/syntx.dev/p/DQ6iBFLDaG_/",
+                                                      "message": "Beautiful", "confirm": True}, 201)
         listing.assert_not_called()
-        self.assertEqual(self.items("queued&environment=live"), [])
+        queued = self.items("queued&environment=live")
+        self.assertEqual([(i["account_id"], i["message"]) for i in queued], [("ig-live", "Beautiful")])
+        post = self.get("/engagement/posts?environment=live")[0]
+        self.assertFalse(post["owned"])  # so it is never watched or auto-replied
 
 
 if __name__ == "__main__":

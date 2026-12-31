@@ -111,7 +111,7 @@ class AgentLoopTests(unittest.TestCase):
         self.assertEqual(str(request.url), "https://openrouter.ai/api/v1/messages")
         self.assertEqual(request.headers["authorization"], "Bearer router-test")
         self.assertNotIn("x-api-key", request.headers)
-        self.assertEqual(json.loads(request.content)["model"], "anthropic/claude-sonnet-5.6")
+        self.assertEqual(json.loads(request.content)["model"], "anthropic/claude-haiku-5.5")
 
     def run_agent(self, responses, **kw):
         page = FakePage()
@@ -158,8 +158,9 @@ class AgentLoopTests(unittest.TestCase):
     def test_quick_photo_setup_stops_before_next(self):
         page = FakePage()
         dialog, create, select = MagicMock(), MagicMock(), MagicMock()
-        dialog.count.side_effect = [0, 1]
+        dialog.count.side_effect = [0, 0, 1]  # no popup, no open composer, then the composer
         dialog.filter.return_value.get_by_text.return_value = select
+        page.get_by_role = MagicMock()
         page.locator = MagicMock(side_effect=[dialog, create])
         page.get_by_text = MagicMock()
         chooser = MagicMock()

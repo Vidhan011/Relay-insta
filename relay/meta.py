@@ -21,8 +21,8 @@ class ProviderError(Exception):
 
 class BeforePublish(ProviderError):
     """Local browser state confirms that Share could not have been invoked."""
-    def __init__(self, message, stage):
-        super().__init__("Failed before publishing. " + message)
+    def __init__(self, message, stage, transient=False):
+        super().__init__("Failed before publishing. " + message, transient=transient)
         self.stage = stage
 
 
@@ -33,7 +33,8 @@ class BrowserInterrupted(ProviderError):
 
 class BrowserCapacity(ProviderError):
     def __init__(self):
-        super().__init__("Browserless reached its session or usage limit. Wait before retrying or check the plan quota.")
+        super().__init__("Browserless reached its session or usage limit. Wait before retrying or check the plan quota.",
+                         transient=True)
 
 
 def cipher():

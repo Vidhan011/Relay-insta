@@ -1,7 +1,7 @@
 import hashlib
 import os
 from .lifecycle import lifecycle
-from .planning import asset_issue, asset_issues, build_plan, campaign_issues, editorial
+from .planning import asset_issue, asset_issues, build_plan, campaign_issues, editorial, publication_caption
 
 from .db import db, dump, emit, load, now, one, rows, set_setting, setting, stamp, uid
 
@@ -49,12 +49,6 @@ def check_permission(c, account):
         if not meta.browser(conn):
             return meta.LEGACY_MESSAGE
     return ""
-
-def publication_caption(asset):
-    lines=[asset["caption"]]
-    if asset["disclosure_mode"]=="required":
-        lines.append(asset["disclosure"])
-    return "\n\n".join(line for line in lines if line)
 
 def state(c, cid, value):
     c.execute("UPDATE campaigns SET state=?,updated=? WHERE id=?",(value,stamp(),cid))

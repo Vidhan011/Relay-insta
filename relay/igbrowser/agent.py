@@ -26,6 +26,7 @@ from urllib.parse import urlparse
 
 from playwright.sync_api import Error as PlaywrightError
 
+from .. import timing
 from ..meta import BeforePublish, BrowserInterrupted, ProviderError
 from ..studio import claude
 from .profile import REAUTH, on_security_page
@@ -52,6 +53,7 @@ TOOLS = [
     _tool("wait", duration={"type": "number", "description": "Seconds, up to 10"}),
 ]
 TOOL_NAMES = {tool["name"] for tool in TOOLS}
+CLICK_MS = 20_000  # Clicks over a cloud connection often take several seconds.
 HALT = "Not executed. Inspect the latest screen before continuing."
 
 _KEYS = {"return": "Enter", "enter": "Enter", "kp_enter": "Enter", "tab": "Tab", "escape": "Escape", "esc": "Escape",
@@ -143,16 +145,22 @@ class Executor:
             return
         try:
             dialog = self.page.locator('[role="dialog"]:visible')
+            # Cloud profiles are asked about notifications on every load, which covers the sidebar.
+            not_now = self.page.get_by_role("button", name="Not Now", exact=True)
+            if dialog.count() and not_now.count():
+                not_now.click(timeout=CLICK_MS)
+                self.page.wait_for_timeout(500)
             if dialog.count():
                 return
-            self.page.locator('svg[aria-label="New post" i], svg[aria-label="Create" i]').click(timeout=2500)
+            self.page.locator('svg[aria-label="New post" i], svg[aria-label="Create" i], '
+                              'svg[aria-label="Post" i]').click(timeout=CLICK_MS)
             self.check_page()
             # Never click an arbitrary "Post" button on a feed or comment.
             if not dialog.count():
-                self.page.get_by_role("menuitem", name="Post", exact=True).click(timeout=1500)
+                self.page.get_by_role("menuitem", name="Post", exact=True).click(timeout=CLICK_MS)
                 self.check_page()
             composer = dialog.filter(has=self.page.get_by_text("Create new post", exact=True))
-            composer.get_by_text("Select from computer", exact=True).click(timeout=2500)
+            composer.get_by_text("Select from computer", exact=True).click(timeout=CLICK_MS)
             self.page.wait_for_timeout(350)
         except PlaywrightError:
             LOG.info("Composer controls require visual navigation")
@@ -179,10 +187,8 @@ class Executor:
         self.check_page()
         try:
             dialog = self.crop_dialog()
-            control = dialog.locator('svg[aria-label*="crop" i], svg[aria-label*="aspect ratio" i], '
-                                     'button[aria-label*="crop" i], [role="button"][aria-label*="aspect ratio" i]')
-            control.first.click(timeout=4000)
-            dialog.get_by_text("Original", exact=True).click(timeout=1500)
+            dialog.locator('svg[aria-label="Select crop" i]').click(timeout=CLICK_MS)
+            dialog.get_by_text("Original", exact=True).click(timeout=CLICK_MS)
             self.page.wait_for_timeout(350)
         except Exception:
             LOG.info("Original aspect ratio needs visual selection")
@@ -265,8 +271,9 @@ class Executor:
         elif name == "type":
             text = str(inp.get("text") or "")
             self.budget.take(text)
-            if self.upload and len(text) > 80:
-                # One input event preserves emoji and avoids 25 ms per character.
+            if "\n" in text or (self.upload and len(text) > 80):
+                # One input event: typed line breaks would press Enter, which submits a comment.
+                # It also preserves emoji and avoids 25 ms per character.
                 page.keyboard.insert_text(text)
             else:
                 page.keyboard.type(text, delay=25)
@@ -301,6 +308,15 @@ def _input(block):
     return raw.model_dump(exclude_none=True) if hasattr(raw, "model_dump") else dict(raw)
 
 
+def _record_usage(response):
+    timing.add("model_turns")
+    usage = getattr(response, "usage", None)
+    for name, field in (("input_tokens", "input_tokens"), ("cache_read_tokens", "cache_read_input_tokens")):
+        count = getattr(usage, field, None)
+        if isinstance(count, int):
+            timing.add(name, count)
+
+
 def run(ctx, page, *, handle, task, allowed_texts, upload=None, max_turns=40, time_limit=360, effort="medium"):
     """Drive the page until Claude reports DONE or FAILED. Returns Claude's final text.
 
@@ -324,16 +340,20 @@ def run(ctx, page, *, handle, task, allowed_texts, upload=None, max_turns=40, ti
         if time.monotonic() > deadline:
             raise Abort("The browser action took too long and was stopped.", uncertain=ex.budget.typed)
         try:
-            response = claude.client().messages.create(
-                model=claude.MODEL, max_tokens=16000, system=SYSTEM.format(handle=handle),
-                thinking={"type": "adaptive"}, output_config={"effort": effort},
-                tools=TOOLS, messages=messages)
+            # Caching reuses earlier screenshots, so history must stay append-only.
+            with timing.span("model"):
+                response = claude.client().messages.create(
+                    model=claude.BROWSER_MODEL, max_tokens=16000, system=SYSTEM.format(handle=handle),
+                    thinking={"type": "adaptive"}, output_config={"effort": effort},
+                    cache_control={"type": "ephemeral"}, tools=TOOLS, messages=messages)
         except anthropic.APIError as error:
             if upload and turn == 0:
-                raise BeforePublish(claude.request_error(error), "browser_setup") from None
+                raise BeforePublish(claude.request_error(error), "browser_setup",
+                                    transient=not isinstance(error, anthropic.BadRequestError)) from None
             raise ProviderError(claude.request_error(error),
                                 transient=not isinstance(error, anthropic.BadRequestError),
                                 uncertain=ex.budget.typed) from None
+        _record_usage(response)
         ex.check_page()
         messages.append({"role": "assistant", "content": response.content})
         if response.stop_reason == "refusal":
