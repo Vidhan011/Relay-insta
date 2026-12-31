@@ -1,12 +1,13 @@
+import {useRemember} from './common.jsx';
 import {CloudProfiles,VoiceForm} from './cloud-profiles.jsx';
 import React,{useMemo,useRef,useState} from 'react';
 import { ArrowUpRight, Boxes, CircleHelp, Globe, List, Maximize, Minus, Network as NetworkIcon, Plus, Users } from 'lucide-react';
 import { api, Badge, BrandIcon, Button, DataTable, Definition, Drawer, Empty, Field, go, Load, Modal, money, number, PageHead, Pager, Panel, SearchBox, Tabs, url, useData } from './common.jsx';
 import { MARKETS } from './campaigns.jsx';
 
-export default function Network({env,refresh,invalidate,toast,subroute,onAccount,onAsset,onJob}){
+export default function Network({env,refresh,browserTask,invalidate,toast,subroute,onAccount,onAsset,onJob}){
   const accounts=useData(url('/accounts',env),refresh), groups=useData(url('/account-groups',env),refresh).data||[], campaigns=useData(url('/campaigns',env),refresh).data||[];
-  const [view,setView]=useState('Accounts'),[query,setQuery]=useState(''),[market,setMarket]=useState(''),[status,setStatus]=useState(subroute||''),[page,setPage]=useState(1),[selected,setSelected]=useState([]),[adding,setAdding]=useState(false),[groupFilter,setGroupFilter]=useState('');
+  const [view,setView]=useRemember(env+':network:view','Accounts'),[query,setQuery]=useRemember(env+':network:query',''),[market,setMarket]=useState(''),[status,setStatus]=useState(subroute||''),[page,setPage]=useState(1),[selected,setSelected]=useState([]),[adding,setAdding]=useState(false),[groupFilter,setGroupFilter]=useState('');
   const data=accounts.data;
   if(!data)return <Load error={accounts.error}/>;
   const groupMembers=groups.find(g=>g.id===groupFilter)?.members;
@@ -14,7 +15,7 @@ export default function Network({env,refresh,invalidate,toast,subroute,onAccount
   function toggle(id){setSelected(prev=>prev.includes(id)?prev.filter(a=>a!==id):[...prev,id]);}
   return <>
     <PageHead title="Accounts" description={data.length+(env==='simulation'?' sandbox accounts':' Instagram accounts in Relay')}/>
-    {env==='live'&&<CloudProfiles accounts={data} invalidate={invalidate}/>}
+    {env==='live'&&<CloudProfiles accounts={data} {...{refresh,invalidate,browserTask}}/>}
     <Tabs values={['Accounts','Account groups','Advanced topology']} value={view} onChange={setView}/>
     {view==='Accounts'&&<Panel>
       <div className="toolbar"><SearchBox value={query} onChange={v=>{setQuery(v);setPage(1);}} placeholder="Search accounts…"/>
@@ -39,7 +40,7 @@ function AccountsTable({items,selected,toggle,onAccount}){
   </tr>)}</DataTable>;
 }
 
-export function AccountInspector({id,close,toast,refresh,invalidate}){
+export function AccountInspector({id,close,toast,refresh,invalidate,browserTask}){
   const {data,error}=useData('/accounts/'+id,refresh);
   async function action(name){
     try{await api('/accounts/'+id+'/'+name,'POST');invalidate();toast('Account updated.');}catch(err){toast(err.message,true);}
@@ -54,8 +55,8 @@ export function AccountInspector({id,close,toast,refresh,invalidate}){
         {data.refresh_error&&<p className="notice warning">{data.refresh_error}</p>}
         {data.cloud_id&&data.refreshed&&<p>Last verified {new Date(data.refreshed).toLocaleString()}</p>}
         <div className="inline">
-          {data.cloud_id&&<Button onClick={async()=>{try{await api('/browserless/verify','POST',{id:data.cloud_id});toast('Account verified.');}catch(e){toast(e.message);}finally{invalidate();}}}>Verify session</Button>}
-          {data.status!=='Disconnected'&&<Button tone="danger" onClick={()=>{if(window.confirm('Disconnect from Relay? Your Browserless profile will stay saved.'))action('disconnect');}}>Disconnect</Button>}
+          {data.cloud_id&&<Button disabled={!!browserTask} onClick={async()=>{try{await api('/browserless/verify','POST',{id:data.cloud_id},'Verifying @'+data.handle);toast('@'+data.handle+' verified.');}catch(e){toast(e.message);}finally{invalidate();}}}>Verify session</Button>}
+          {data.status!=='Disconnected'&&<Button tone="danger" disabled={!!browserTask} onClick={()=>{if(window.confirm('Disconnect from Relay? Your Browserless profile will stay saved.'))return action('disconnect');}}>Disconnect</Button>}
         </div>
         {data.status==='Ready'&&<VoiceForm account={data} invalidate={invalidate} toast={toast}/>}
       </>}

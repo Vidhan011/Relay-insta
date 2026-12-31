@@ -19,6 +19,23 @@ class ProviderError(Exception):
         self.diagnostics = diagnostics or {}
 
 
+class BeforePublish(ProviderError):
+    """Local browser state confirms that Share could not have been invoked."""
+    def __init__(self, message, stage):
+        super().__init__("Failed before publishing. " + message)
+        self.stage = stage
+
+
+class BrowserInterrupted(ProviderError):
+    def __init__(self, message="Browserless session interrupted. Check the browser session limit and connection."):
+        super().__init__(message, uncertain=True, diagnostics={"code": "browser_interrupted"})
+
+
+class BrowserCapacity(ProviderError):
+    def __init__(self):
+        super().__init__("Browserless reached its session or usage limit. Wait before retrying or check the plan quota.")
+
+
 def cipher():
     from cryptography.fernet import Fernet
     try:

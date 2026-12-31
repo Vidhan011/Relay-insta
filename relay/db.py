@@ -19,6 +19,9 @@ def now(offset=0):
 def stamp(offset=0):
     return now(offset).isoformat()
 
+def worker_online(heartbeat):
+    return bool(heartbeat and heartbeat >= stamp(-30))
+
 def dump(value):
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
 
@@ -63,7 +66,7 @@ def emit(c, kind, message, campaign=None, job=None, severity="info"):
 def migrate():
     with db(True) as c:
         version = c.execute("PRAGMA user_version").fetchone()[0]
-        for number in range(version+1,13):
+        for number in range(version+1,14):
             migration=Path(__file__).parent / "migrations" / f"{number:03}.sql"
             for statement in migration.read_text().split(";"):
                 if statement.strip():

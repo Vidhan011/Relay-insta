@@ -5,7 +5,49 @@ export { Activity, ArrowDownRight, ArrowRight, ArrowUpRight, AudioLines, BadgeCh
 export const API = '/api/v1';
 export const go = path => { window.location.hash = path; };
 export const url = (path, env) => path+(path.includes('?') ? '&' : '?')+'environment='+env;
-export async function api(path, method='GET', data) {
+// Track commands independently of the screen that started them.
+const pending=new Map();
+const listeners=new Set();
+function subscribe(fn){listeners.add(fn);return ()=>listeners.delete(fn);}
+function notify(){listeners.forEach(fn=>fn());}
+const browserTask=()=>pending.get('browser')||null;
+export function useBrowserTask(){
+  return React.useSyncExternalStore(subscribe,browserTask,()=>null);
+}
+
+export async function api(path,method='GET',data,label){
+  if(method==='GET')return request(path,method,data);
+  const key=label?'browser':method+':'+path;
+  if(pending.has(key))throw Error('Already in progress. Please wait for the current action.');
+  pending.set(key,label||path);
+  notify();
+  try{return await request(path,method,data);}
+  finally{pending.delete(key);notify();}
+}
+
+export function useRemember(key,initial){
+  const storageKey='relay:v1:'+key;
+  const [value,setValue]=useState(()=>{
+    try{
+      const saved=sessionStorage.getItem(storageKey);
+      if(saved!==null)return JSON.parse(saved);
+    }catch{}
+    return initial;
+  });
+  const ref=useRef(value);
+  function update(next){
+    const result=typeof next==='function'?next(ref.current):next;
+    ref.current=result;
+    setValue(result);
+    try{
+      if(result===null||result==='')sessionStorage.removeItem(storageKey);
+      else sessionStorage.setItem(storageKey,JSON.stringify(result));
+    }catch{}
+  }
+  return [value,update];
+}
+
+async function request(path, method, data) {
   const form=data instanceof FormData;
   const options={ method, headers: method==='GET' ? {} : {'X-Relay-Action':'1',...(!form&&{'Content-Type':'application/json'})} };
   if(method!=='GET') options.body=form?data:JSON.stringify(data??{});
@@ -14,7 +56,7 @@ export async function api(path, method='GET', data) {
   try { body=await res.json(); } catch {
     throw Error('The workspace returned an unexpected response.');
   }
-  if(!res.ok) throw Error(body.error||'This action could not be completed.');
+  if(!res.ok) throw Object.assign(Error(body.error||'This action could not be completed.'),{status:res.status});
   return body;
 }
 export function useData(path, refresh=0, poll=0){
@@ -70,12 +112,29 @@ export function relative(time){
 }
 export const statusTone=s=>['Ready','Approved','Completed','Verified','Sent','Running','Operational'].includes(s)?'green':['Scheduled','Queued','Processing','Planning'].includes(s)?'blue':['Awaiting Approval','Pending','Paused','Retry scheduled','Review','Review media','Waiting for post'].includes(s)?'amber':['Blocked','Needs attention','Expired','Failed','Unknown outcome','Disconnected'].includes(s)?'red':'neutral';
 export function Badge({children,tone,dot=true}){return <span className={'badge '+(tone||statusTone(children))}>{dot&&<i/>}{children}</span>;}
-export function Button({icon:Icon,children,tone='',className='',...props}){return <button className={'button '+tone+' '+className} {...props}>{Icon&&<Icon size={16}/>} {children}</button>;}
+export function Button({icon:Icon,children,tone='',className='',onClick,disabled,busy=false,...props}){
+  const [pending,setPending]=useState(false);
+  const running=useRef(false);
+  function click(event){
+    if(running.current)return;
+    const result=onClick(event);
+    if(result?.then){
+      running.current=true;
+      setPending(true);
+      return result.finally(()=>{running.current=false;setPending(false);});
+    }
+  }
+  const active=pending||busy;
+  return <button className={'button '+tone+' '+className} {...props} disabled={disabled||active}
+    aria-busy={active||undefined} onClick={onClick?click:undefined}>
+    {active?<i className="busy-ring" aria-hidden="true"/>:Icon&&<Icon size={16}/>} {children}
+  </button>;
+}
 export function LinkButton({icon:Icon,children,href, ...props}){return <a className="button" href={href} {...props}>{Icon&&<Icon size={16}/>} {children}</a>;}
 export function PageHead({title,description,actions,label}){return <div className="page-head"><div>{label&&<div className="section-label">{label}</div>}<h1>{title}</h1>{description&&<p>{description}</p>}</div>{actions&&<div className="actions">{actions}</div>}</div>;}
 export function Panel({title,subtitle,action,className='',children}){return <section className={'panel '+className}>{title&&<header className="panel-header"><div><h2>{title}</h2>{subtitle&&<p>{subtitle}</p>}</div>{action}</header>}{children}</section>;}
 export function Empty({icon:Icon=CircleHelp,title='Nothing to show',text}){return <div className="empty"><span><Icon size={20}/></span><strong>{title}</strong>{text&&<p>{text}</p>}</div>;}
-export function Load({error}){return error?<Empty icon={TriangleAlert} title="Workspace unavailable" text={error}/>:<div role="status" className="load"><i/>Loading workspace…</div>;}
+export function Load({error,label='Loading workspace…'}){return error?<Empty icon={TriangleAlert} title="Workspace unavailable" text={error}/>:<div role="status" className="load"><i/>{label}</div>;}
 export function Tabs({values,value,onChange}){return <div className="tabs" aria-label="Views">{values.map(name=><button type="button" key={name} aria-pressed={name===value} className={name===value?'selected':''} onClick={()=>onChange(name)}>{name}</button>)}</div>;}
 export function Field({label,children,help}){return <label className="field"><span>{label}</span>{children}{help&&<small>{help}</small>}</label>;}
 export function SearchBox({value,onChange,placeholder='Search…',...props}){return <label className="searchbox"><Search size={16}/><input type="search" value={value} onChange={e=>onChange(e.target.value)} placeholder={placeholder} aria-label={placeholder} {...props}/></label>;}

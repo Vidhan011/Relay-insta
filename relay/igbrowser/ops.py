@@ -6,12 +6,15 @@ RELAY opens the real profile or post page and harvests the JSON the page
 itself loads (GraphQL responses and embedded data), picking out objects that
 look like posts or comments. That follows whatever the website currently does.
 """
+from contextlib import contextmanager
 import json
 import os
 import re
 import time
 
-from ..meta import ProviderError, cipher
+from playwright.sync_api import Error as PlaywrightError, TimeoutError as PlaywrightTimeout
+
+from ..meta import BeforePublish, BrowserInterrupted, ProviderError, cipher
 from . import agent
 from .profile import HOME, ensure_signed_in, media_pk, session, shortcode_from_url, shortcode_to_pk
 
@@ -248,10 +251,26 @@ def _find_own(comments, handle, message, since, parent=None):
     return None
 
 
+@contextmanager
+def _action_session(account, connection):
+    try:
+        with _open(account, connection) as session:
+            yield session
+    except PlaywrightTimeout:
+        raise BrowserInterrupted("Playwright timed out waiting for a browser action.") from None
+    except PlaywrightError as exc:
+        # Only expose fixed categories. Raw exceptions can contain the CDP URL.
+        if any(word in str(exc).lower() for word in ("closed", "disconnected", "browser has crashed")):
+            raise BrowserInterrupted("The browser or tab closed during the request.") from None
+        raise BrowserInterrupted("Playwright could not complete a browser action.") from None
+
+
 def _attempt(action):
     """Run the Claude action; return its ProviderError instead of raising, so the result is still checked."""
     try:
         action()
+    except BrowserInterrupted:
+        raise
     except ProviderError as error:
         return error
     return None
@@ -273,7 +292,7 @@ def _comment_task(message, reply_to=None):
 def _comment(account, connection, media_id, message, comment_id=None):
     handle = account["handle"]
     link = _permalink(_code_for(media_id))
-    with _open(account, connection) as (ctx, page):
+    with _action_session(account, connection) as (ctx, page):
         harvest = Harvest(page)
         try:
             page.goto(link, wait_until="domcontentloaded", timeout=45_000)
@@ -333,7 +352,18 @@ def create_media(account, connection, path, caption, *, alt_text="", ai_generate
     if video:
         steps.append("If Instagram says video posts are now shared as reels, click 'OK'. Wait for the video to "
                      "finish loading before continuing.")
-    steps.append("Click 'Next' on the crop step and 'Next' on the edit step without changing anything.")
+        steps.append("Click 'Next' on the crop step and 'Next' on the edit step without changing anything.")
+    else:
+        from PIL import Image, ImageOps
+        with Image.open(path) as photo:
+            width, height = ImageOps.exif_transpose(photo).size
+        ratio = min(("4:5", 0.8), ("1:1", 1), ("16:9", 16/9), key=lambda pair: abs(width/height-pair[1]))
+        fallback = f" If Original is unavailable, choose {ratio[0]}." if abs(width/height-ratio[1]) < 0.002 else ""
+        steps.append(f"The approved photo is {width} by {height} pixels. Preserve the complete image. "
+                     "On Crop, Relay tries Original. Inspect the preview. If clipped, open the aspect ratio "
+                     "control at bottom left and choose Original." + fallback +
+                     " Check a fresh screenshot. Never zoom in, trim, or proceed with missing edges. "
+                     "Only when the whole photo fits, click Next, then Next on Edit without filters.")
     allowed = []
     if caption:
         steps.append("Click the caption field and type exactly the approved caption:\n"
@@ -346,7 +376,35 @@ def create_media(account, connection, path, caption, *, alt_text="", ai_generate
     if ai_generated:
         steps.append("If an 'Add AI label' switch is shown under 'Advanced settings', turn it on.")
     steps.append("Click 'Share' once and wait until Instagram says the post has been shared.")
-    since = int(time.time())
+    since = None
+    opened = time.monotonic()
+    try:
+        with _action_session(account, connection) as (ctx, page):
+            since = int(time.time())
+            return _publish_once(ctx, page, account, path, caption, steps, allowed, since)
+    except BrowserInterrupted as cause:
+        elapsed = round(time.monotonic() - opened)
+        if since is None:
+            raise BeforePublish(str(cause), "browser_setup") from None
+        check = "The profile check found no unique matching post."
+        # Release the original session and account lock before a single read.
+        # Never replay the upload or Share after an ambiguous disconnect.
+        try:
+            with _action_session(account, connection) as (_, page):
+                media, _, _ = _visit(page, f"{HOME}{account['handle']}/")
+                matches = [m for m in _own_media(media, account)
+                           if caption.strip() and _caption(m).strip() == caption.strip()
+                           and since <= int(m.get("taken_at") or 0) <= int(time.time())
+                           and (m.get("id") or m.get("pk"))]
+                if len(matches) == 1:
+                    return str(matches[0].get("id") or matches[0]["pk"])
+        except (ProviderError, ValueError, TypeError):
+            check = "The profile check could not finish."
+        raise BrowserInterrupted(f"{cause} Elapsed before recovery {elapsed}s. {check} "
+                                 "Check Instagram before retrying.") from None
+
+
+def _publish_once(ctx, page, account, path, caption, steps, allowed, since):
     head = caption.strip()[:60]
 
     def newest(media):
@@ -354,21 +412,24 @@ def create_media(account, connection, path, caption, *, alt_text="", ai_generate
             if int(m.get("taken_at") or 0) >= since - 120 and _caption(m).strip().startswith(head):
                 return str(m.get("id") or m.get("pk"))
         return None
-    with _open(account, connection) as (ctx, page):
-        harvest = Harvest(page)
-        try:
-            error = _attempt(lambda: agent.run(ctx, page, handle=account["handle"], task="\n".join(steps),
-                                               allowed_texts=allowed, upload=path, max_turns=50, time_limit=480))
-            page.wait_for_timeout(2000)
-            found = newest(harvest.results()[0])
-        finally:
-            harvest.close()
-        tries = VERIFY_TRIES if (error is None or error.uncertain) else 0
-        for attempt in range(tries):
-            if found:
-                break
-            time.sleep(2 + attempt)
-            found = newest(_visit(page, f"{HOME}{account['handle']}/")[0])
+    harvest = Harvest(page)
+    try:
+        error = _attempt(lambda: agent.run(ctx, page, handle=account["handle"], task="\n".join(steps),
+                                           allowed_texts=allowed, upload=path, max_turns=50, time_limit=480))
+        if isinstance(error, BeforePublish):
+            raise error
+        if page.is_closed() is True:
+            raise BrowserInterrupted()
+        page.wait_for_timeout(2000)
+        found = newest(harvest.results()[0])
+    finally:
+        harvest.close()
+    tries = VERIFY_TRIES if (error is None or error.uncertain) else 0
+    for attempt in range(tries):
+        if found:
+            break
+        time.sleep(2 + attempt)
+        found = newest(_visit(page, f"{HOME}{account['handle']}/")[0])
     if found:
         return found
     if error is not None:

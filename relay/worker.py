@@ -1,4 +1,5 @@
 import argparse
+from contextlib import contextmanager
 import logging
 import os
 import threading
@@ -11,6 +12,39 @@ from .studio import claude, content, engagement
 from .workflow import Rejected, asset_issue, campaign, check_permission, generate, publication_caption, settle, simulate, state
 
 LOG = logging.getLogger("relay.worker")
+
+def heartbeat_loop(stop, job):
+    while not stop.wait(5):
+        try:
+            with db(True) as c:
+                set_setting(c, "heartbeat", stamp())
+                if job:
+                    c.execute("""UPDATE jobs SET lease=? WHERE id=? AND attempt=?
+                                 AND state='Processing'""", (stamp(95), job["id"], job["attempt"]))
+        except Exception:
+            LOG.exception("Could not refresh worker heartbeat")
+
+
+@contextmanager
+def keep_alive(job=None):
+    # The main loop already records a heartbeat while idle.
+    stop = threading.Event()
+    thread = threading.Thread(target=heartbeat_loop, args=(stop, job), name="relay-heartbeat", daemon=True)
+    thread.start()
+    try:
+        yield
+    finally:
+        stop.set()
+        thread.join()
+
+
+def pause_interrupted(c, job):
+    cid = job["campaign_id"]
+    if campaign(c, cid)["state"] in ("Scheduled", "Running"):
+        state(c, cid, "Paused")
+        emit(c, "pause", "Campaign paused after an interrupted publication. Check Instagram before resuming.",
+             cid, job["id"], "warning")
+
 
 def tick():
     advisory=None
@@ -25,6 +59,7 @@ def tick():
             advisory=(run["id"],cp,plan)
         for expired in rows(c,"SELECT jobs.*,campaigns.environment,accounts.handle FROM jobs JOIN campaigns ON campaigns.id=jobs.campaign_id JOIN assignments ON assignments.id=assignment_id JOIN accounts ON accounts.id=account_id WHERE jobs.state='Processing' AND lease<=?",(stamp(),)):
             if expired["environment"]=="live":
+                pause_interrupted(c, expired)
                 settle(c,expired,"Unknown outcome",expired["external_id"],"Worker interrupted during live request. Verify publication on Instagram before recovery.",{})
             else:
                 settle(c,expired,"Retry scheduled",None,"Worker lease expired",{})
@@ -54,10 +89,12 @@ def tick():
                 else:
                     live=(job,account,asset,one(c,"SELECT * FROM connections WHERE account_id=?",(account["id"],)))
     if live:
-        perform_live(*live)
+        with keep_alive(live[0]):
+            perform_live(*live)
     if advisory and claude.available():
         rid,cp,plan=advisory
-        output=claude.plan_advice(cp,plan)
+        with keep_alive():
+            output=claude.plan_advice(cp,plan)
         if output:
             with db(True) as c:
                 plan["model_advice"]=output
@@ -68,6 +105,8 @@ def perform_live(job,account,asset,connection):
     external=job["external_id"]
     publish_started=bool(job["publish_started"])
     diagnostics={}
+    interrupted=False
+    confirmed_before_publish=False
     stage="configuration"
     try:
         if not meta.configured() or os.getenv("META_LIVE_ENABLED")!="1":
@@ -99,6 +138,15 @@ def perform_live(job,account,asset,connection):
             c.execute("UPDATE jobs SET external_id=? WHERE id=?",(external,job["id"]))
         stage="verify_post"
         result=("Verified",external,None,meta.verify(external,account,connection))
+    except meta.BrowserInterrupted as error:
+        interrupted=True
+        stage="browser_interrupted"
+        diagnostics["provider"]=error.diagnostics
+        result=("Unknown outcome",external,str(error),{})
+    except meta.BeforePublish as error:
+        confirmed_before_publish=not external
+        stage=error.stage
+        result=("Unknown outcome" if external else "Failed",external,str(error),{})
     except meta.ProviderError as error:
         diagnostics["provider"]=error.diagnostics
         if error.uncertain or (publish_started and not external):
@@ -113,6 +161,12 @@ def perform_live(job,account,asset,connection):
     except (ValueError,KeyError,TypeError,ImportError):
         result=("Unknown outcome" if publish_started or external else "Failed",external,"Live integration configuration or credential is invalid.",{})
     with db(True) as c:
+        if interrupted:
+            pause_interrupted(c, job)
+        if confirmed_before_publish:
+            # Clear the claim atomically with the failed attempt for a manual retry.
+            c.execute("UPDATE jobs SET publish_started=0 WHERE id=? AND attempt=? AND state='Processing'",
+                      (job["id"], job["attempt"]))
         settle(c,job,*result,{"stage":stage,**diagnostics})
 
 def studio_loop(stop):

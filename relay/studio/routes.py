@@ -2,6 +2,7 @@
 
 relay.app calls register() with its Flask app and request helpers (works under python -m relay.app too).
 """
+from .. import activity
 from flask import jsonify, request
 
 from ..db import db, one, rows, stamp
@@ -116,7 +117,7 @@ def register(app, API, body, short, campaign_input):
     def studio_creative(did):
         file = request.files.get("file")
         if not file:
-            raise Rejected("Attach the JPEG for this post.", 400)
+            raise Rejected("Attach the image for this post.", 400)
         from .. import media
         data = file.read(media.SIZE + 1)
         with db(True) as c:
@@ -143,7 +144,7 @@ def register(app, API, body, short, campaign_input):
     def engagement_accounts():
         env = _env()
         with db() as c:
-            accounts = rows(c, """SELECT accounts.id, accounts.handle, accounts.status FROM accounts
+            accounts = rows(c, """SELECT accounts.id, accounts.handle, accounts.status, posts_synced_at, posts_sync_count, posts_sync_error FROM accounts
                                   WHERE environment=? AND status='Ready' AND (environment='simulation' OR id IN (SELECT account_id FROM connections))
                                   ORDER BY handle LIMIT 300""", (env,))
             for a in accounts:
@@ -158,7 +159,7 @@ def register(app, API, body, short, campaign_input):
     @app.post(API + "/engagement/accounts/<aid>/sync")
     def engagement_sync(aid):
         body()
-        return {"synced": engagement.sync_posts(aid)}
+        return engagement.sync_posts(aid)
 
     @app.patch(API + "/engagement/posts/<pid>")
     def engagement_post_update(pid):
@@ -168,7 +169,10 @@ def register(app, API, body, short, campaign_input):
     @app.post(API + "/engagement/posts/<pid>/check")
     def engagement_check(pid):
         body()
-        return {"new_comments": engagement.poll_post(pid)}
+        with db() as c:
+            post = engagement._post(c, pid)
+        with activity.interactive("comments", f"Checking comments for @{post['handle']}"):
+            return {"new_comments": engagement.poll_post(pid)}
 
     @app.post(API + "/engagement/posts/<pid>/simulate")
     def engagement_simulate(pid):
@@ -185,7 +189,9 @@ def register(app, API, body, short, campaign_input):
     @app.post(API + "/engagement/comment-by-link")
     def engagement_comment_link():
         data = body()
-        return engagement.comment_by_link(short(data, "account_id", 100, required=True), data.get("url"), data), 201
+        aid = short(data, "account_id", 100, required=True)
+        with activity.interactive("link", "Checking the Instagram post link"):
+            return engagement.comment_by_link(aid, data.get("url"), data), 201
 
     @app.get(API + "/engagement/items")
     def engagement_items():
@@ -194,7 +200,7 @@ def register(app, API, body, short, campaign_input):
         if status and status not in groups:
             raise Rejected("Invalid status.", 400)
         with db() as c:
-            return jsonify(engagement.item_list(c, _env(), groups.get(status)))
+            return jsonify(engagement.item_list(c, _env(), groups.get(status), request.args.get("account_id")))
 
     @app.post(API + "/engagement/items/<iid>/<action>")
     def engagement_item_action(iid, action):

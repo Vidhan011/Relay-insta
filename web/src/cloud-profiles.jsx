@@ -1,9 +1,11 @@
 import React,{useState} from 'react';
 import {Cloud,RefreshCw} from 'lucide-react';
-import {api,Badge,Button,DataTable,Field,Panel,useData,Load} from './common.jsx';
+import {api,Badge,Button,DataTable,Field,Panel,useData,useRemember,Load} from './common.jsx';
 
-export function CloudProfiles({accounts,invalidate}){
-  const [profiles,setProfiles]=useState(null);
+export function CloudProfiles({accounts,invalidate,browserTask,refresh}){
+  const saved=useData('/browserless/profiles',refresh);
+  const profiles=saved.data?.profiles;
+  const [progress,setProgress]=useState('');
   const [busy,setBusy]=useState('');
   const [error,setError]=useState('');
   const [results,setResults]=useState({});
@@ -12,34 +14,43 @@ export function CloudProfiles({accounts,invalidate}){
     setError('');
     setResults({});
     try{
-      const data=await api('/browserless/sync','POST');
-      setProfiles(data.profiles);
+      await api('/browserless/sync','POST',{},'Syncing Browserless profiles');
       invalidate();
-    }catch(e){setError(e.message);setProfiles(null);}
+    }catch(e){setError(e.message);}
     finally{setBusy('');}
   }
   async function verify(items){
-    for(const item of items){
+    setError('');
+    for(const [index,item] of items.entries()){
+      setProgress(items.length>1?(index+1)+' of '+items.length:'');
       setBusy(item.id);
       let result;
       try{
-        const {handle}=await api('/browserless/verify','POST',{id:item.id});
+        const {handle}=await api('/browserless/verify','POST',{id:item.id},'Verifying '+item.name);
         result={handle};
-      }catch(e){result={error:e.message};}
+      }catch(e){
+        if(e.status===429||e.status===502||!e.status){
+          setError(e.message+' Verification stopped at '+item.name+'.');
+          break;
+        }
+        result={error:e.message};
+      }
       setResults(old=>({...old,[item.id]:result}));
       invalidate();
     }
-    setBusy('');
+    setBusy('');setProgress('');
   }
   return <Panel title="Browserless profiles" className="section-gap"
     subtitle="Sync lists saved profiles. Verify opens Instagram to confirm the account and link it to Relay."
-    action={<Button icon={RefreshCw} disabled={!!busy} onClick={sync}>{busy==='sync'?'Syncing…':'Sync profiles'}</Button>}>
-    {error&&<p role="alert" className="notice warning">{error}</p>}
+    action={<Button icon={RefreshCw} disabled={!!busy||!!browserTask} onClick={sync}>{busy==='sync'?'Syncing…':'Sync profiles'}</Button>}>
+    {!saved.data&&!saved.error&&<Load label="Loading saved profiles…"/>}
+    {saved.data?.synced_at&&<div className="toolbar muted">Last synced {new Date(saved.data.synced_at).toLocaleString()}</div>}
+    {(error||saved.error)&&<p role="alert" className="notice warning">{error||saved.error}</p>}
     {profiles?.length===0&&<p className="panel-body">No profiles found for this token. Save a login under Authenticated Profiles in Browserless, then sync again.</p>}
     {!!profiles?.length&&<>
       <div className="toolbar"><Cloud size={16}/><strong>{profiles.length} saved profiles</strong>
         <span className="muted">Verification uses one browser session at a time. Keep this page open.</span>
-        <Button disabled={!!busy} onClick={()=>verify(profiles)}>Verify all</Button></div>
+        <Button disabled={!!busy||!!browserTask} onClick={()=>verify(profiles)}>{progress?'Verifying '+progress:'Verify all'}</Button></div>
       <DataTable columns={['Cloud profile','Instagram','Status','']}>{profiles.map(p=>{
         const account=accounts.find(a=>a.cloud_id===p.id);
         const result=results[p.id];
@@ -47,7 +58,7 @@ export function CloudProfiles({accounts,invalidate}){
         const issue=result?.error||account?.refresh_error;
         return <tr key={p.id}><td>{p.name}</td><td>{handle?'@'+handle:'—'}</td>
           <td>{busy===p.id?'Checking…':issue?<span role="alert">{issue}</span>:<Badge>{account?.status||'Unverified'}</Badge>}</td>
-          <td><Button disabled={!!busy} onClick={()=>verify([p])}>Verify</Button></td></tr>;
+          <td><Button disabled={!!busy||!!browserTask} onClick={()=>verify([p])}>Verify</Button></td></tr>;
       })}</DataTable>
     </>}
   </Panel>;
@@ -57,6 +68,7 @@ export function VoiceForm({account,invalidate,toast}){
   const {data,error}=useData('/studio/profiles');
   const [busy,setBusy]=useState(false);
   const [issue,setIssue]=useState('');
+  const [draft,remember]=useRemember('voice:'+account.id,null);
   if(!data)return <Load error={error}/>;
   const voice=data.find(p=>p.account_id===account.id)||data.find(p=>p.handle===account.handle);
   async function save(e){
@@ -65,16 +77,16 @@ export function VoiceForm({account,invalidate,toast}){
     setBusy(true);setIssue('');
     try{
       await api('/studio/voice','POST',{account_id:account.id,...fields});
-      invalidate();toast('Voice saved for @'+account.handle);
+      remember(null);invalidate();toast('Voice saved for @'+account.handle);
     }catch(e){setIssue(e.message);}
     finally{setBusy(false);}
   }
-  return <form className="stack" onSubmit={save}>
+  return <form className="stack" onSubmit={save} onChange={e=>remember(Object.fromEntries(new FormData(e.currentTarget)))}>
     <h3>Content Studio voice</h3>
-    <Field label="Topic"><input name="niche" required maxLength={200} defaultValue={voice?.niche}/></Field>
-    <Field label="Audience"><input name="audience" required maxLength={600} defaultValue={voice?.audience}/></Field>
-    <Field label="Writing style"><textarea name="voice" required maxLength={1500} defaultValue={voice?.voice}/></Field>
+    <Field label="Topic"><input name="niche" required maxLength={200} defaultValue={draft?.niche??voice?.niche}/></Field>
+    <Field label="Audience"><input name="audience" required maxLength={600} defaultValue={draft?.audience??voice?.audience}/></Field>
+    <Field label="Writing style"><textarea name="voice" required maxLength={1500} defaultValue={draft?.voice??voice?.voice}/></Field>
     {issue&&<p className="form-error" role="alert">{issue}</p>}
-    <Button disabled={busy}>Save voice</Button>
+    <Button busy={busy}>Save voice</Button>
   </form>;
 }

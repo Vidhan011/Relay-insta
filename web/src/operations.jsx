@@ -1,3 +1,5 @@
+import {BulkActions,useSelection,cancellable} from './bulk-actions.jsx';
+import {useRemember} from './common.jsx';
 import React,{useEffect,useState} from 'react';
 import { Activity, ArrowRight, ArrowUpRight, AudioLines, Boxes, CircleStop, Download, FlaskConical, GitFork, Globe, Instagram, Pause, Play, Plus, Radio, ShieldCheck, TriangleAlert, Zap } from 'lucide-react';
 import { API, api, Badge, BrandIcon, Button, compact, DataTable, date, Definition, Drawer, Empty, Field, go, LinkButton, Load, Modal, money, number, PageHead, Pager, Panel, relative, SearchBox, Tabs, url, useData } from './common.jsx';
@@ -5,7 +7,7 @@ import { AgentSteps, BrandForm, JobRows, PlanSummary } from './campaigns.jsx';
 import { Chart, EventList, StatGrid } from './overview.jsx';
 
 export function Analytics({env,refresh}){
-  const [days,setDays]=useState(30),[campaign,setCampaign]=useState('');
+  const [days,setDays]=useRemember(env+':analytics:days',30),[campaign,setCampaign]=useState('');
   const all=useData(url('/analytics/overview?days='+days,env),refresh,2600);
   const specific=useData(campaign?'/analytics/campaigns/'+campaign+'?days='+days:null,refresh,2600);
   const data=campaign?specific.data:all.data;
@@ -20,21 +22,23 @@ export function Analytics({env,refresh}){
 }
 
 export function Execution({env,refresh,invalidate,toast,onJob}){
+  const selection=useSelection();
   const jobs=useData(url('/jobs',env),refresh,1400),events=useData(url('/execution/events',env),refresh,1400), overview=useData(url('/analytics/overview',env),refresh,2100).data;
-  const [query,setQuery]=useState(''),[status,setStatus]=useState(''),[page,setPage]=useState(1),[tab,setTab]=useState('Upcoming'),[fault,setFault]=useState('transient');
+  const [query,setQuery]=useState(''),[status,setStatus]=useState(''),[page,setPage]=useState(1),[tab,setTab]=useRemember(env+':schedule:tab','Upcoming'),[fault,setFault]=useState('transient');
   const queued=['Scheduled','Queued','Processing','Retry scheduled'];
   const states=tab==='Event log'?['info','success','warning']:tab==='Upcoming'?queued:['Scheduled','Queued','Processing','Verified','Retry scheduled','Failed','Blocked','Cancelled','Unknown outcome'];
-  const items=(jobs.data||[]).filter(j=>(tab!=='Upcoming'||queued.includes(j.state))&&(!status||j.state===status)&&[j.handle,j.id,j.campaign,j.asset,j.error].join(' ').toLowerCase().includes(query.toLowerCase()));
+  const items=(jobs.data||[]).filter(j=>(tab!=='Upcoming'||queued.includes(j.state))&&(!status||j.state===status)&&[j.handle,j.id,j.campaign_id,j.campaign,j.asset,j.error].join(' ').toLowerCase().includes(query.toLowerCase()));
   if(tab==='Upcoming')items.sort((a,b)=>Date.parse(a.due)-Date.parse(b.due));
   const filtered=(events.data||[]).filter(e=>(!status||e.severity===status)&&[e.message,e.kind,e.campaign,e.severity].join(' ').toLowerCase().includes(query.toLowerCase()));
   return <>
     <PageHead title="Schedule" description="Review upcoming posts in order of publication, inspect attempts and check delivery history." actions={<><Badge tone={overview?.worker_online?'green':'amber'}>{overview?.worker_online?'Worker online':'Worker offline'}</Badge><LinkButton icon={Download} href={API+url('/execution/export',env)}>Export logs</LinkButton></>}/>
     {env==='simulation'&&<div className="notice execution-notice"><FlaskConical size={16}/><span>Simulation controls</span><div className="push inline"><select aria-label="Simulation failure scenario" value={fault} onChange={e=>setFault(e.target.value)}><option value="transient">Transient error</option><option value="expired">Expired authorisation</option><option value="format">Unavailable format</option><option value="timeout">Timeout after acceptance</option></select><Button onClick={async()=>{try{await api('/simulation/failures','POST',{count:1,scenario:fault});invalidate();toast('The failure scenario is armed for the next simulation job.');}catch(err){toast(err.message,true);}}}>{fault==='transient'?'Inject transient failure':'Inject failure'}</Button><Button onClick={async()=>{try{const r=await api('/simulation/advance','POST');invalidate();toast(r.advanced+' publications moved into the queue.');}catch(err){toast(err.message,true);}}}>Advance schedule</Button></div></div>}
-    <div className="mini-stats">{states.map(k=><button key={k} className={'panel mini-stat '+(status===k?'current':'')} onClick={()=>{setStatus(status===k?'':k);setPage(1);}}><span>{k}</span><strong>{tab!=='Event log'?(overview?.jobs?.[k]||0):(events.data||[]).filter(e=>e.severity===k).length}</strong></button>)}</div>
-    <Tabs values={['Upcoming','All jobs','Event log']} value={tab} onChange={v=>{setTab(v);setStatus('');setPage(1);}}/>
+    <div className="mini-stats">{states.map(k=><button key={k} className={'panel mini-stat '+(status===k?'current':'')} onClick={()=>{setStatus(status===k?'':k);selection.clear();setPage(1);}}><span>{k}</span><strong>{tab!=='Event log'?(overview?.jobs?.[k]||0):(events.data||[]).filter(e=>e.severity===k).length}</strong></button>)}</div>
+    <Tabs values={['Upcoming','All jobs','Event log']} value={tab} onChange={v=>{setTab(v);setStatus('');selection.clear();setPage(1);}}/>
     <Panel>
-      <div className="toolbar"><SearchBox placeholder={tab!=='Event log'?'Search jobs…':'Search execution events…'} value={query} onChange={v=>{setQuery(v);setPage(1);}}/><select aria-label="Execution status filter" value={status} onChange={e=>{setStatus(e.target.value);setPage(1);}}><option value="">{tab!=='Event log'?'All job states':'All severities'}</option>{states.map(k=><option key={k}>{k}</option>)}</select></div>
-      {tab!=='Event log'?(jobs.data?<JobRows jobs={items.slice((page-1)*12,page*12)} onSelect={onJob}/>:<Load error={jobs.error}/>):(events.data?<EventList events={filtered.slice((page-1)*12,page*12)} limit={12} onSelect={e=>e.job_id?onJob(e.job_id):e.campaign_id&&go('/campaigns/'+e.campaign_id+'/Activity')}/>:<Load error={events.error}/>)}
+      <div className="toolbar"><SearchBox placeholder={tab!=='Event log'?'Search jobs…':'Search execution events…'} value={query} onChange={v=>{setQuery(v);selection.clear();setPage(1);}}/><select aria-label="Execution status filter" value={status} onChange={e=>{setStatus(e.target.value);selection.clear();setPage(1);}}><option value="">{tab!=='Event log'?'All job states':'All severities'}</option>{states.map(k=><option key={k}>{k}</option>)}</select></div>
+      {tab!=='Event log'&&<BulkActions {...{env,selection,invalidate,toast}} items={items.filter(cancellable)} filtered={!!(status||query)} afterChange={()=>setPage(1)}/>}
+      {tab!=='Event log'?(jobs.data?<JobRows selection={selection} jobs={items.slice((page-1)*12,page*12)} onSelect={onJob}/>:<Load error={jobs.error}/>):(events.data?<EventList events={filtered.slice((page-1)*12,page*12)} limit={12} onSelect={e=>e.job_id?onJob(e.job_id):e.campaign_id&&go('/campaigns/'+e.campaign_id+'/Activity')}/>:<Load error={events.error}/>)}
       <Pager page={page} setPage={setPage} total={tab!=='Event log'?items.length:filtered.length}/>
     </Panel>
   </>;
@@ -96,7 +100,7 @@ export function BrandDirectory({refresh,invalidate,toast}){
 }
 export function Approvals({env,refresh,invalidate,toast}){
   const {data,error}=useData(url('/approvals',env),refresh,1700);
-  const [view,setView]=useState('Pending');
+  const [view,setView]=useRemember(env+':approvals:tab','Pending');
   const filtered=(data||[]).filter(a=>view!=='Pending'||a.status==='Pending');
   return <><PageHead title="Approvals" description="Review campaign plans before campaigns enter the publishing queue."/><Tabs values={['Pending','History']} value={view} onChange={setView}/>
     <Panel>{!data?<Load error={error}/>:filtered.length?<DataTable columns={['Campaign','Request','Requested','Status','Actions']}>{filtered.map(a=><tr key={a.id}><td><a href={'#/campaigns/'+a.campaign_id+'/Strategy'}>{a.campaign}</a></td><td className="mono">{a.id}</td><td>{date(a.created)}</td><td><Badge>{a.status}</Badge></td><td><button className="text-button" onClick={()=>go('/campaigns/'+a.campaign_id+'/Strategy')}>Review plan <ArrowRight size={15}/></button></td></tr>)}</DataTable>:<Empty icon={ShieldCheck} title="No approval requests" text="New campaign approval requests will appear here."/>}</Panel>

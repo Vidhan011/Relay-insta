@@ -80,6 +80,65 @@ class EngagementTests(unittest.TestCase):
             c.execute("INSERT INTO connections(account_id,token,scopes,expires,login_method,cloud_name,cloud_id) VALUES (?,?,?,?,?,?,?)",
                       ("ig-live", meta.cipher().encrypt(b"tok"), "[]", "9999-12-31T23:59:59+00:00", "browserless","alias","key"))
 
+    def test_slow_sync_blocks_other_tabs_and_profiles(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Event
+
+        self.live_account()
+        entered, release = Event(), Event()
+
+        def slow(*args):
+            entered.set()
+            if not release.wait(5):
+                raise TimeoutError
+            return [{"id":"one","caption":"Loaded once"}]
+
+        with patch.object(meta, "list_media", side_effect=slow) as listing, ThreadPoolExecutor(1) as pool:
+            future = pool.submit(engagement.sync_posts, "ig-live")
+            try:
+                self.assertTrue(entered.wait(3))
+                activity = self.get("/browserless/activity")["active"]
+                self.assertIn("@thatldragoguy", activity["label"])
+                self.post("/engagement/accounts/ig-live/sync", code=409)
+                self.post("/browserless/verify", {"id":"different"}, 409)
+                self.post("/browserless/sync", code=409)
+                self.assertEqual(self.get("/engagement/posts?environment=live&account_id=ig-live"), [])
+            finally:
+                release.set()
+            self.assertEqual(future.result()["synced"], 1)
+            self.assertIsNone(self.get("/browserless/activity")["active"])
+            self.assertTrue(self.post("/engagement/accounts/ig-live/sync")["cached"])
+            listing.assert_called_once()
+        self.assertEqual(self.get("/engagement/posts?environment=live&account_id=ig-live")[0]["caption"],"Loaded once")
+        self.assertEqual(self.get("/engagement/posts?environment=live&account_id=other"), [])
+        account = self.get("/engagement/accounts?environment=live")[0]
+        self.assertTrue(account["posts_synced_at"])
+        self.assertEqual(account["posts_sync_count"],1)
+
+    def test_failed_refresh_preserves_cache_and_releases_guard(self):
+        self.live_account()
+        path = "/engagement/accounts/ig-live/sync"
+        with patch.object(meta, "list_media", return_value=[{"id":"one","caption":"Saved"}]):
+            self.post(path)
+        with store.db(True) as c:
+            c.execute("UPDATE accounts SET posts_synced_at=? WHERE id='ig-live'", (store.stamp(-40),))
+        with patch.object(meta, "list_media", side_effect=RuntimeError("private token")):
+            self.post(path, code=502)
+        account = self.get("/engagement/accounts?environment=live")[0]
+        self.assertIn("Could not refresh",account["posts_sync_error"])
+        self.assertNotIn("private token",str(account))
+        self.assertIsNone(self.get("/browserless/activity")["active"])
+        self.assertEqual(self.get("/engagement/posts?environment=live")[0]["caption"], "Saved")
+        with patch.object(meta, "list_media", return_value=[]):
+            self.assertEqual(self.post(path)["synced"], 0)
+        self.assertIsNone(self.get("/engagement/accounts?environment=live")[0]["posts_sync_error"])
+
+    def test_inbox_filtered_before_pagination(self):
+        post = self.sim_post()
+        self.post(f"/engagement/posts/{post['id']}/simulate", {"text":"Hi"},201)
+        self.assertEqual(len(self.items("review&account_id="+post["account_id"])),1)
+        self.assertEqual(self.items("review&account_id=other"),[])
+
     def test_live_requires_connected_account_and_live_flag(self):
         self.live_account()
         account = self.get("/engagement/accounts?environment=live")[0]

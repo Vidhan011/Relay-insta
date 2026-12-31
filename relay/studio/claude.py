@@ -1,17 +1,18 @@
 """Claude adapter: the single AI provider for RELAY.
 
 Every call asks for JSON matching a schema (structured outputs), runs with
-adaptive thinking, and opts into server-side refusal fallbacks. Claude has no
+adaptive thinking through OpenRouter. Claude has no
 tools here: it only returns text that RELAY's deterministic code validates and
 stores for a person to review.
 """
 import json
 import os
+import re
 
 import anthropic
 
-MODEL = os.getenv("RELAY_CLAUDE_MODEL", "claude-opus-5-5")
-FALLBACK_BETA = "server-side-fallback-2026-07-01"
+MODEL = os.getenv("RELAY_CLAUDE_MODEL", "anthropic/claude-sonnet-5.6")
+OPENROUTER_URL = "https://openrouter.ai/api"
 _client = None
 
 
@@ -21,15 +22,45 @@ class ClaudeError(Exception):
 
 def available():
     """Claude is enabled when credentials are present (or explicitly forced)."""
-    return bool(os.getenv("ANTHROPIC_API_KEY") or os.getenv("ANTHROPIC_AUTH_TOKEN")
+    return bool(os.getenv("OP_API_KEY", "").strip()
                 or os.getenv("RELAY_CLAUDE_ENABLED") == "1")
 
 
 def client():
     global _client
     if _client is None:
-        _client = anthropic.Anthropic(max_retries=2, timeout=600)
+        key = os.getenv("OP_API_KEY", "").strip()
+        if not key:
+            raise ClaudeError("Set OP_API_KEY to your OpenRouter API key.")
+        _client = anthropic.Anthropic(base_url=OPENROUTER_URL, auth_token=key,
+                                      max_retries=2, timeout=600)
     return _client
+
+
+def request_error(error):
+    """Classify the rejection without echoing prompts, credentials or screenshots."""
+    status = getattr(error, "status_code", None)
+    if not status:
+        return f"OpenRouter request failed ({type(error).__name__})."
+    reason = ""
+    if status == 401:
+        reason = " Check OP_API_KEY."
+    elif status == 402:
+        reason = " Check OpenRouter credits."
+    elif status == 400:
+        message = str(error).lower()
+        for keywords, hint in [
+            (("credit balance", "billing", "insufficient credit"), "Check API credits and billing."),
+            (("computer_toolset", "tool types", "tools."), "Check computer tool compatibility."),
+            (("output_config", "thinking", "fallbacks"), "Check model output and thinking settings."),
+            (("model",), "Check the configured model and access."),
+        ]:
+            if any(k in message for k in keywords):
+                reason = " " + hint
+                break
+    rid = getattr(error, "request_id", None)
+    ref = f" Request ID {rid}." if isinstance(rid, str) and re.fullmatch(r"req_[a-zA-Z0-9_-]{1,100}", rid) else ""
+    return f"OpenRouter request failed (HTTP {status}).{reason}{ref}"
 
 
 def _text(response):
@@ -59,14 +90,12 @@ def _parse(text):
 def ask_json(system, prompt, schema, effort="medium", max_tokens=16000):
     """Send one request and return the parsed JSON object."""
     try:
-        response = client().beta.messages.create(
+        response = client().messages.create(
             model=MODEL,
             max_tokens=max_tokens,
             system=system,
             thinking={"type": "adaptive"},
             output_config={"effort": effort, "format": {"type": "json_schema", "schema": schema}},
-            betas=[FALLBACK_BETA],
-            fallbacks="default",
             messages=[{"role": "user", "content": prompt}],
         )
     except anthropic.APIConnectionError:
@@ -74,9 +103,9 @@ def ask_json(system, prompt, schema, effort="medium", max_tokens=16000):
     except anthropic.RateLimitError:
         raise ClaudeError("Claude rate limit reached. Retry shortly.") from None
     except anthropic.AuthenticationError:
-        raise ClaudeError("Claude rejected the API key. Check ANTHROPIC_API_KEY.") from None
+        raise ClaudeError("OpenRouter rejected the API key. Check OP_API_KEY.") from None
     except anthropic.APIStatusError as error:
-        raise ClaudeError(f"Claude request failed (HTTP {error.status_code}).") from None
+        raise ClaudeError(request_error(error)) from None
     data = _parse(_text(response))
     if not isinstance(data, dict):
         raise ClaudeError("Claude returned an unexpected shape.")

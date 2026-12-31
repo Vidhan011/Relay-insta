@@ -197,7 +197,7 @@ def queue(c, kind, pid, draft_id=None, note=""):
     if not isinstance(note, str) or len(note) > 500:
         raise Rejected("Notes for Claude must be under 500 characters.", 400)
     if not claude.available():
-        raise Rejected("Claude is not configured. Set ANTHROPIC_API_KEY for the server and worker.")
+        raise Rejected("Claude is not configured. Set OP_API_KEY for the server and worker.")
     if one(c, "SELECT id FROM studio_tasks WHERE profile_id=? AND status IN ('Queued','Running')", (pid,)):
         raise Rejected("Claude is already working on this account. Wait for it to finish.")
     tid = uid("task")
@@ -480,11 +480,12 @@ def create_creative(c, did, data, form):
     ai_generated = form.get("ai_generated", "1" if draft["ai_label"] else "0") == "1"
     final = compose_caption(caption, hashtags, disclosure)
     if len(data) > media.SIZE or not media.inspect(data)[1].startswith("image/"):
-        raise Rejected("Upload a JPEG image for this post.", 400)
+        raise Rejected("Upload a JPEG, PNG or WebP image for this post.", 400)
     p = profile(c, draft["profile_id"])
-    asset = media.insert_asset(c, data, ensure_brand(c, p), f"@{p['handle']} · {draft['beat'][:90]}", final, "", None,
+    asset = media.upload_asset(c, data, ensure_brand(c, p), f"@{p['handle']} · {draft['beat'][:90]}", final, "", None,
                                rights_basis="owned", disclosure_mode="not_applicable")
-    c.execute("UPDATE assets SET alt_text=?,ai_generated=? WHERE id=?", (alt_text.strip(), int(ai_generated), asset["id"]))
+    c.execute("UPDATE assets SET alt_text=?,ai_generated=? WHERE id IN (?,?)",
+              (alt_text.strip(), int(ai_generated), asset["id"], asset["version_of"]))
     c.execute("""UPDATE studio_drafts SET status='Creative',asset_id=?,caption=?,hashtags=?,alt_text=?,updated=? WHERE id=?""",
               (asset["id"], caption.strip(), dump(hashtags), alt_text.strip(), stamp(), did))
     emit(c, "studio", f"Draft turned into a creative · @{p['handle']}")

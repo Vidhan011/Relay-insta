@@ -34,7 +34,11 @@ def get_job_list(c, cid=None, environment="simulation"):
         campaigns.name campaign, campaigns.currency, campaigns.environment
         FROM jobs JOIN assignments ON assignments.id=jobs.assignment_id JOIN accounts ON accounts.id=assignments.account_id
         JOIN assets ON assets.id=assignments.asset_id JOIN campaigns ON campaigns.id=jobs.campaign_id
-        WHERE campaigns.environment=? AND (? IS NULL OR jobs.campaign_id=?) ORDER BY jobs.updated DESC LIMIT 1500""",(environment,cid,cid))
+        WHERE campaigns.environment=? AND (? IS NULL OR jobs.campaign_id=?)
+        AND (jobs.state IN ('Scheduled','Queued','Retry scheduled','Processing') OR jobs.id IN (
+          SELECT j.id FROM jobs j JOIN campaigns cp ON cp.id=j.campaign_id
+          WHERE cp.environment=? AND (? IS NULL OR j.campaign_id=?) ORDER BY j.updated DESC LIMIT 1500
+        )) ORDER BY jobs.updated DESC""",(environment,cid,cid,environment,cid,cid))
 
 def check_permission(c, account):
     if account["status"] != "Ready":
@@ -222,5 +226,9 @@ def finalize(c, cid):
         failures=one(c,"SELECT COUNT(*) n FROM jobs WHERE campaign_id=? AND state<>'Verified'",(cid,))["n"]
         cp=campaign(c,cid)
         if cp["state"] in ("Running","Scheduled","Paused"):
+            if not one(c,"SELECT id FROM jobs WHERE campaign_id=? AND state!='Cancelled'",(cid,)):
+                state(c,cid,"Cancelled")
+                emit(c,"campaign","All publication jobs cancelled",cid)
+                return
             state(c,cid,"Failed" if failures else "Completed")
             emit(c,"campaign","Campaign completed with exceptions" if failures else "Campaign completed",cid)

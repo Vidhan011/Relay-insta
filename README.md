@@ -2,7 +2,9 @@
 
 RELAY is a local workspace for planning, approving and scheduling Instagram campaigns. Build a storyboard of posts and comments, review creative assets, and track delivery from the timeline. A Python worker runs scheduled jobs while the React console shows their progress.
 
-**Using an existing Browserless token?** Open **Live → Accounts → Sync profiles**. Check that you recognise the saved profiles, then select **Verify** beside one. This opens a cloud browser and checks the Instagram account ID and handle. Only verified accounts can publish. **Verify all** checks each saved profile sequentially and consumes browser time. See the [account guide](docs/instagram.md).
+**Using an existing Browserless token?** Open **Live → Accounts → Sync profiles**. Check that you recognise the saved profiles, then select **Verify** beside one. This opens a cloud browser and checks the Instagram account ID and handle. Only verified accounts can publish. **Verify all** checks each saved profile sequentially and consumes browser time. Relay automatically fits tall and ultrawide still images onto a feed canvas using the dominant border colour. Transparent edges default to white. Review the fitted JPEG before approval. The original stays under **Versions**. For an existing image, open **Media Library → Fit image to canvas → Auto-fit for Instagram → Create preview version**. Approve and select that version in the campaign.
+
+See the [account guide](docs/instagram.md).
 
 With no token, fresh installs open the Sandbox with fictional accounts and campaigns. Brands and media are shared across workspace views. Use a separate data directory for fully isolated tests.
 
@@ -57,16 +59,18 @@ Use [`.env.example`](.env.example) as a template for a private `.env` file. Rest
 
 ### Content Studio and engagement
 
-Set `ANTHROPIC_API_KEY` to enable Claude drafting and plan advice. Use `RELAY_CLAUDE_MODEL` to override the model. Open **Content Studio** to draft a series of posts for an account you own. Each voice profile defines the persona, audience, hashtag groups and brand keywords.
+Set `OP_API_KEY` to your OpenRouter key. Relay sends drafts, planning prompts and browser action screenshots through OpenRouter to Claude Sonnet 5.6. Use `RELAY_CLAUDE_MODEL` to override the model. Open **Content Studio** to draft a series of posts for an account you own. Each voice profile defines the persona, audience, hashtag groups and brand keywords.
 
 1. Open a verified account in Accounts. Enter its topic, audience and writing style and choose **Save voice**. Content Studio also accepts bulk voice imports from `accounts.yaml`. Use **Publishes as** to select a simulation account for a dry run.
 2. Select **Draft next post**. The worker asks Claude to plan the series and draft the next post. Open the draft when it appears in the table.
-3. Open a draft to edit the caption, hashtags and alt text, redraft with a note, or reject it. Copy the image brief, produce the image, upload the JPEG and confirm you own it. This creates an owned, unpaid-editorial **creative** with the caption, hashtags and disclosure line combined, and Instagram's AI label on by default.
+3. Open a draft to edit the caption, hashtags and alt text, redraft with a note, or reject it. Copy the image brief, produce the image, upload the JPEG, PNG or WebP and confirm you own it. This creates an owned, unpaid-editorial **creative** with the caption, hashtags and disclosure line combined, and Instagram's AI label on by default.
 4. Approve the creative and select **Create editorial campaign**. Confirm that the content is unpaid and the account is yours. Generate the plan, review it and approve it before scheduling.
 
 In **Engagement**, review comment threads, draft replies or comment on a post by link. You can enable automatic replies per post with a daily cap. Flagged comments wait for human review.
 
 ### Live Instagram publishing
+
+Relay automatically fits tall and ultrawide still images onto a feed canvas using the dominant border colour. Transparent edges default to white. Review the fitted JPEG before approval. The original stays under **Versions**. For an existing image, open **Media Library → Fit image to canvas → Auto-fit for Instagram → Create preview version**. Approve and select that version in the campaign.
 
 See the [account guide](docs/instagram.md). Set the workspace credentials, `META_TOKEN_KEY` and `BROWSERLESS_TOKEN` in your private environment. Browserless stores logins. Relay checks identity at verification and the Instagram user ID at each browser launch. Browser writes use Claude and send screenshots of the signed-in page to the provider. Live campaigns support JPEG photos and MP4 reels. The Content Studio draft attachment is JPEG only.
 

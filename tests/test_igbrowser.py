@@ -22,6 +22,9 @@ class FakePage:
                         move=lambda x, y: None, wheel=lambda dx, dy: None)
         self.handlers = {}
 
+    def locator(self, selector):
+        raise ops.PlaywrightError("No composer controls")
+
     def screenshot(self, type="png"):
         return b"png"
 
@@ -36,7 +39,7 @@ class FakePage:
 
 
 def tool(name, i, **inp):
-    return NS(type="tool_use", id=f"t{i}", name=name, toolset_name="computer", input=inp)
+    return NS(type="tool_use", id=f"t{i}", name=name, input=inp)
 
 
 def reply(*blocks, stop="tool_use"):
@@ -83,6 +86,33 @@ class GuardTests(unittest.TestCase):
 
 
 class AgentLoopTests(unittest.TestCase):
+    def test_openrouter_wire_request_uses_only_op_key(self):
+        import httpx2
+        import json
+        calls = []
+
+        def respond(request):
+            calls.append(request)
+            return httpx2.Response(200, json={
+                "id": "msg_test", "type": "message", "role": "assistant",
+                "model": agent.claude.MODEL, "stop_reason": "end_turn",
+                "content": [{"type": "text", "text": "DONE"}],
+                "usage": {"input_tokens": 5, "output_tokens": 1}})
+
+        sdk = agent.claude.anthropic.Anthropic
+        with httpx2.Client(transport=httpx2.MockTransport(respond)) as http, \
+                patch.dict(os.environ, {"OP_API_KEY": "router-test", "ANTHROPIC_API_KEY": "unused"}), \
+                patch.object(agent.claude, "_client", None), \
+                patch.object(agent.claude.anthropic, "Anthropic", side_effect=lambda **kw: sdk(http_client=http, **kw)):
+            page = FakePage()
+            agent.run(NS(pages=[page]), page, handle="me", task="test", allowed_texts=[])
+        self.assertEqual(len(calls), 1)
+        request = calls[0]
+        self.assertEqual(str(request.url), "https://openrouter.ai/api/v1/messages")
+        self.assertEqual(request.headers["authorization"], "Bearer router-test")
+        self.assertNotIn("x-api-key", request.headers)
+        self.assertEqual(json.loads(request.content)["model"], "anthropic/claude-sonnet-5.6")
+
     def run_agent(self, responses, **kw):
         page = FakePage()
         ctx = NS(pages=[page])
@@ -93,6 +123,17 @@ class AgentLoopTests(unittest.TestCase):
             result = agent.run(ctx, page, handle="me", task="t", allowed_texts=["Hello there"], **kw)
         return result, page, client
 
+    def test_bad_request_is_sanitized_and_not_retried(self):
+        import anthropic
+        response = NS(status_code=400, headers={"request-id": "req_test"}, request=MagicMock())
+        error = anthropic.BadRequestError("credit balance too low private-data", response=response, body=None)
+        with self.assertRaises(meta.ProviderError) as raised:
+            self.run_agent([error])
+        self.assertFalse(raised.exception.transient)
+        self.assertIn("HTTP 400", str(raised.exception))
+        self.assertIn("billing", str(raised.exception))
+        self.assertNotIn("private-data", str(raised.exception))
+
     def test_executes_batch_and_returns_on_done(self):
         result, page, client = self.run_agent([
             reply(tool("left_click", 1, coordinate=[640, 700]), tool("type", 2, text="Hello there"),
@@ -102,9 +143,9 @@ class AgentLoopTests(unittest.TestCase):
         self.assertEqual(page.typed, ["Hello there"])
         self.assertEqual(page.pressed, ["Enter"])
         second = client.messages.create.call_args_list[1].kwargs
-        self.assertEqual(second["tools"][0]["type"], "computer_toolset_20260801")
+        self.assertIn("left_click", {t["name"] for t in second["tools"]})
         results = second["messages"][2]["content"]
-        self.assertEqual([r["toolset_name"] for r in results], ["computer"] * 3)
+        self.assertTrue(all("toolset_name" not in r for r in results))
         self.assertTrue(isinstance(results[-1]["content"], list))  # screenshot attached to the batch's last result
 
     def test_unapproved_typing_is_refused_and_later_calls_halted(self):
@@ -113,6 +154,65 @@ class AgentLoopTests(unittest.TestCase):
                 reply(tool("type", 1, text="visit evil.example"), tool("key", 2, text="Return")),
                 reply(text("FAILED: could not type"), stop="end_turn")])
         self.assertFalse(raised.exception.uncertain)  # nothing approved was typed
+
+    def test_quick_photo_setup_stops_before_next(self):
+        page = FakePage()
+        dialog, create, select = MagicMock(), MagicMock(), MagicMock()
+        dialog.count.side_effect = [0, 1]
+        dialog.filter.return_value.get_by_text.return_value = select
+        page.locator = MagicMock(side_effect=[dialog, create])
+        page.get_by_text = MagicMock()
+        chooser = MagicMock()
+        select.click.side_effect = lambda **kw: page.handlers["filechooser"](chooser)
+        executor = agent.Executor(NS(pages=[page]), page, [], "poster.jpg")
+        with patch.object(agent.Path, "read_bytes", return_value=b"approved"):
+            executor.prepare_photo()
+        create.click.assert_called_once()
+        chooser.set_files.assert_called_once()
+        self.assertTrue(executor.crop_pending)
+        self.assertFalse(executor.past_crop)
+        self.assertEqual(page.clicks, [])
+
+    def test_long_caption_uses_one_approved_input(self):
+        page = FakePage()
+        page.keyboard.insert_text = MagicMock()
+        caption = "Heading 👀\n" + "Approved caption " * 50
+        executor = agent.Executor(NS(pages=[page]), page, [caption], "poster.jpg")
+        executor.run("type", {"text": caption})
+        with self.assertRaises(agent.Violation):
+            executor.run("type", {"text": "Unapproved text " * 10})
+        page.keyboard.insert_text.assert_called_once_with(caption)
+
+    def test_timeout_is_distinguished_from_browser_closure(self):
+        with patch.object(ops, "_open", side_effect=ops.PlaywrightTimeout("private token")):
+            with self.assertRaisesRegex(meta.BrowserInterrupted, "timed out") as exc:
+                with ops._action_session({}, {}):
+                    self.fail("unexpected session")
+        self.assertNotIn("private", str(exc.exception))
+
+    def test_crop_selection_discards_stale_click_and_confirms_failure(self):
+        page = FakePage()
+        dialog = MagicMock()
+        dialog.get_by_text.side_effect = lambda text, **kw: NS(is_visible=lambda: text != "Share", click=MagicMock())
+        client = MagicMock()
+        client.messages.create.side_effect = [
+            reply(tool("left_click", 1, coordinate=[1, 2]), tool("left_click", 2, coordinate=[3, 4])),
+            reply(text("FAILED: poster is clipped"), stop="end_turn")]
+        def upload(*args, **kw):
+            page.clicks.append(args)
+            page.handlers["filechooser"](MagicMock())
+        page.mouse.click = upload
+        with patch.object(agent.claude, "available", return_value=True), patch.object(agent.claude, "client", return_value=client), \
+                patch.object(agent.Executor, "crop_dialog", return_value=dialog), patch.object(agent.Path, "read_bytes", return_value=b"photo"):
+            with self.assertRaises(meta.BeforePublish):
+                agent.run(NS(pages=[page]), page, handle="me", task="test", allowed_texts=[], upload="poster.jpg")
+        self.assertEqual(len(page.clicks), 1)
+        dialog.get_by_text.assert_any_call("Original", exact=True)
+
+    def test_model_claim_alone_cannot_enable_retry(self):
+        with self.assertRaises(meta.ProviderError) as exc:
+            self.run_agent([reply(text("FAILED: stopped at Crop, nothing posted"), stop="end_turn")], upload="poster.jpg")
+        self.assertNotIsInstance(exc.exception, meta.BeforePublish)
 
     def test_security_page_aborts(self):
         page = FakePage()
@@ -208,6 +308,54 @@ class BrowserConnectionTests(unittest.TestCase):
 
 class VideoPublishTests(unittest.TestCase):
     setUp = test_studio.StudioTests.setUp
+
+    def test_portrait_instructions_preserve_original(self):
+        from PIL import Image
+        _, account, conn = BrowserConnectionTests.connect(self)
+        path = os.path.join(store.DATA, "poster.jpg")
+        Image.new("RGB", (1080, 1350)).save(path)
+        with contextlib.ExitStack() as stack:
+            for p in BrowserConnectionTests.fake_browser(self, {}):
+                stack.enter_context(p)
+            run = stack.enter_context(patch.object(ops.agent, "run", side_effect=meta.BeforePublish("Stopped", "image_crop")))
+            with self.assertRaises(meta.BeforePublish):
+                ops.create_media(account, conn, path, "Poster")
+        task = run.call_args.kwargs["task"]
+        self.assertIn("Original", task)
+        self.assertIn("4:5", task)
+        self.assertIn("1080 by 1350", task)
+
+    def test_closed_page_reconciles_once_without_republishing(self):
+        from PIL import Image
+        _, account, conn = BrowserConnectionTests.connect(self)
+        path = os.path.join(store.DATA, "poster.jpg")
+        Image.new("RGB", (80, 100)).save(path)
+        post = {"id":"12_4242", "taken_at":1000, "caption":{"text":"Caption"}}
+        for candidate in [post, dict(post, taken_at=999), dict(post, id="12_777"),
+                          dict(post, caption={"text":"Caption plus"}), None]:
+            with self.subTest(candidate=candidate), contextlib.ExitStack() as stack:
+                pages = []
+                @contextlib.contextmanager
+                def opened(*args):
+                    page = MagicMock()
+                    page.is_closed.return_value = False
+                    page.wait_for_timeout.side_effect = ops.PlaywrightError("Target closed token=private")
+                    pages.append(page)
+                    yield NS(pages=[page]), page
+                stack.enter_context(patch.object(ops, "_open", opened))
+                stack.enter_context(patch.object(ops.time, "time", return_value=1000))
+                run = stack.enter_context(patch.object(ops.agent, "run", return_value="DONE"))
+                visit = stack.enter_context(patch.object(ops, "_visit", return_value=({"12":candidate} if candidate else {}, {}, {})))
+                if candidate == post:
+                    self.assertEqual(ops.create_media(account, conn, path, "Caption"), "12_4242")
+                else:
+                    with self.assertRaises(meta.BrowserInterrupted) as caught:
+                        ops.create_media(account, conn, path, "Caption")
+                    self.assertNotIn("private", str(caught.exception))
+                    self.assertTrue(caught.exception.uncertain)
+                self.assertEqual(len(pages), 2)
+                run.assert_called_once()
+                visit.assert_called_once_with(pages[1], "https://www.instagram.com/browseracct/")
 
     def test_browser_publishes_mp4_as_reel(self):
         aid, account, conn = BrowserConnectionTests.connect(self)

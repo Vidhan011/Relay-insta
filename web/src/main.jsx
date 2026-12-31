@@ -1,7 +1,7 @@
 import React,{useCallback,useEffect,useRef,useState} from 'react';
 import {createRoot} from 'react-dom/client';
 import { Bell, Check, ChevronDown, ChevronRight, CircleAlert, Ellipsis, FlaskConical, Images, Layers3, Menu, MessagesSquare, Moon, PanelLeftClose, PanelLeftOpen, Plus, Search, Settings as SettingsIcon, Sun, Workflow, X } from 'lucide-react';
-import { api, Button, Empty, Field, go, Load, Logo, Modal, NAV, url, useData, useDialog } from './common.jsx';
+import { api, Button, Empty, Field, go, Load, Logo, Modal, NAV, url, useData, useDialog, useBrowserTask } from './common.jsx';
 import Overview,{EventList} from './overview.jsx';
 import Campaigns,{campaignColor} from './campaign-library.jsx';
 import {Builder,CampaignDetail} from './campaigns.jsx';
@@ -121,6 +121,14 @@ function App(){
   const session=useData('/session',sessionRefresh);
   const env=selectedEnv||session.data?.default_environment||'simulation';
   const {data:status,error:statusError}=useData(session.data?.authenticated?url('/analytics/overview',env):null,refresh,3000);
+  const localTask=useBrowserTask();
+  const remoteTask=useData(session.data?.authenticated&&env==='live'?'/browserless/activity':null,refresh,3000).data?.active;
+  const browserTask=localTask||remoteTask?.label;
+  const lastTask=useRef(null);
+  useEffect(()=>{
+    if(lastTask.current&&!remoteTask)bump(i=>i+1);
+    lastTask.current=remoteTask;
+  },[remoteTask]);
   const editor=page==='campaigns'&&!!id;
   const [compact,setCompact]=useState(()=>localStorage.getItem('relay-compact')==='true');
   const [wideEditor,setWideEditor]=useState(false);
@@ -156,7 +164,7 @@ function App(){
   if(!session.data)return <Load error={session.error}/>;
   if(!session.data.authenticated)return <SignIn onSignIn={()=>setSessionRefresh(i=>i+1)}/>;
   const nav=flat.find(([k])=>k===page)||flat[0],[,label]=nav;
-  const shared={env,starred,toggleStar,refresh,invalidate,toast,onCreate,onEdit,onJob,onAsset,onAccount,onDraft};
+  const shared={env,browserTask,starred,toggleStar,refresh,invalidate,toast,onCreate,onEdit,onJob,onAsset,onAccount,onDraft};
   let content;
   switch(page){
     case 'campaigns':content=id?<CampaignDetail key={id} cid={id} tab={tab} {...shared}/>:<Campaigns {...shared} status={status} statusError={statusError}/>;break;
@@ -176,7 +184,9 @@ function App(){
     <Sidebar page={nav[0]} {...{id,theme,setTheme,status,starred,collapse,collapsed,showPalette}} open={mobile} close={()=>setMobile(false)} profile={session.data} showProfile={()=>setDialog({kind:'profile'})}/>
     <main className="main">
       <TopBar {...{env,setEnv,status,setMobile,label,page,id,showPalette,collapsed,collapse}} notify={()=>setDialog({kind:'notifications'})}/>
-      <div className="main-content" key={env}>{content}</div></main>
+      <div className="main-content" key={env}>
+        {browserTask&&<div className="task-status" role="status"><i className="busy-ring"/>{browserTask}… You can browse saved data while you wait.</div>}
+        {content}</div></main>
     {dialog?.kind==='new'&&<Modal title="New campaign" description={env==='live'?'Live Instagram':'Simulation'} onClose={()=>setDialog(null)}><NewWorkspace env={env} onAdvanced={()=>setDialog({kind:'create'})} onDone={cid=>{setDialog(null);invalidate();go('/campaigns/'+cid);}}/></Modal>}
     {dialog?.kind==='create'&&<Modal wide title={dialog.cp?'Edit campaign':'New campaign'} description={env==='simulation'?'Simulation environment':'Live Instagram environment'} onClose={()=>setDialog(null)}><Builder env={env} existing={dialog.cp} onClose={()=>setDialog(null)} onDone={cid=>{setDialog(null);invalidate();go('/campaigns/'+cid);toast(dialog.cp?'Campaign updated.':'Campaign saved.');}}/></Modal>}
     {dialog?.kind==='notifications'&&<Modal title="Workspace notifications" onClose={()=>setDialog(null)}><EventList events={status?.events||[]} limit={6} onSelect={e=>{setDialog(null);if(e.job_id)onJob(e.job_id);else go(e.campaign_id?'/campaigns/'+e.campaign_id+'/Activity':'/execution');}}/></Modal>}

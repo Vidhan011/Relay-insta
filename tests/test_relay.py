@@ -29,7 +29,7 @@ class RelayTests(unittest.TestCase):
             patch("relay.seed.MEDIA",root/"media"),
             patch("relay.media.MEDIA",root/"media"),
             patch("relay.worker.MEDIA",root/"media"),
-            patch.dict(os.environ,{"BROWSERLESS_TOKEN":"","RELAY_SEED_DEMO":"1","RELAY_ACCESS_PASSWORD":"","ANTHROPIC_API_KEY":"","ANTHROPIC_AUTH_TOKEN":"","RELAY_CLAUDE_ENABLED":"","META_LIVE_ENABLED":"","META_TOKEN_KEY":"","RELAY_SESSION_KEY":"","RELAY_SECURE_COOKIE":"","RELAY_REQUIRE_AUTH":""}),
+            patch.dict(os.environ,{"BROWSERLESS_TOKEN":"","RELAY_SEED_DEMO":"1","RELAY_ACCESS_PASSWORD":"","OP_API_KEY":"","ANTHROPIC_AUTH_TOKEN":"","RELAY_CLAUDE_ENABLED":"","META_LIVE_ENABLED":"","META_TOKEN_KEY":"","RELAY_SESSION_KEY":"","RELAY_SECURE_COOKIE":"","RELAY_REQUIRE_AUTH":""}),
         ]
         for target in patches:
             target.start()
@@ -130,6 +130,62 @@ class RelayTests(unittest.TestCase):
         self.post(f"/assets/{draft['id']}/approve",code=409)
         new=self.post(f"/assets/{draft['id']}/transform",{"aspect":"9:16"},201)
         self.assertEqual((new["width"],new["height"],new["status"]),(1080,1920,"Draft"))
+
+    def test_auto_fit_upload_keeps_corners_and_original(self):
+        for size, target, pad, corners in [
+            ((180, 320), (1080, 1350), (20, 500), [(176, 12), (904, 1338)]),
+            ((600, 100), (1080, 566), (300, 12), [(8, 201), (1072, 365)]),
+        ]:
+            with self.subTest(size=size):
+                im = Image.new("RGB", size, (20, 42, 82))
+                im.paste((240, 5, 5), (0, 0, 12, 12))
+                im.paste((240, 5, 5), (size[0]-12, size[1]-12, *size))
+                buf = io.BytesIO()
+                im.save(buf, "JPEG", quality=98)
+                item = self.upload(content=buf.getvalue(), rights_basis="owned").json
+                self.assertEqual((item["width"], item["height"]), target)
+                self.assertEqual((item["status"], item["rights_basis"]), ("Draft", "owned"))
+                original = self.get("/assets/"+item["version_of"])
+                self.assertEqual((store.MEDIA/original["file"]).read_bytes(), buf.getvalue())
+                with Image.open(store.MEDIA/item["file"]) as result:
+                    self.assertEqual(result.size, target)
+                    self.assertLess(max(abs(a-b) for a,b in zip(result.getpixel(pad), (20,42,82))), 5)
+                    for pos in corners:
+                        self.assertGreater(result.getpixel(pos)[0], 215)
+                self.post("/assets/"+item["id"]+"/approve")
+                self.assertEqual(self.get("/assets/"+original["id"])["status"], "Draft")
+
+    def test_feed_ready_jpeg_unchanged_and_manual_fit_preserves_metadata(self):
+        buf = io.BytesIO()
+        Image.new("RGB", (180, 120), "navy").save(buf, "JPEG")
+        item = self.upload(content=buf.getvalue()).json
+        self.assertIsNone(item["version_of"])
+        self.assertEqual((store.MEDIA/item["file"]).read_bytes(), buf.getvalue())
+        with store.db(True) as c:
+            c.execute("UPDATE assets SET alt_text='Poster', ai_generated=1 WHERE id=?", (item["id"],))
+        portrait = self.post("/assets/"+item["id"]+"/transform", {"aspect":"9:16"}, 201)
+        fitted = self.post("/assets/"+portrait["id"]+"/transform", {"aspect":"auto"}, 201)
+        self.assertEqual((fitted["width"], fitted["height"]), (1080, 1350))
+        self.assertEqual((fitted["alt_text"], fitted["ai_generated"]), ("Poster", 1))
+
+    def test_transparent_upload_and_exif_rotation(self):
+        for kind in ("PNG", "WEBP"):
+            buf = io.BytesIO()
+            im = Image.new("RGBA", (120, 120), (0,0,0,0))
+            im.paste("red", (30,30,90,90))
+            im.save(buf, kind)
+            item = self.upload(content=buf.getvalue()).json
+            self.assertEqual(item["media_type"], "image/jpeg")
+            with Image.open(store.MEDIA/item["file"]) as result:
+                self.assertEqual(result.size, (120,120))
+                self.assertGreater(min(result.getpixel((4,4))), 248)
+                self.assertLess(result.getpixel((60,60))[1], 10)
+        buf = io.BytesIO()
+        exif = Image.Exif()
+        exif[274] = 6
+        Image.new("RGB", (320,180), "orange").save(buf, "JPEG", exif=exif)
+        rotated = self.upload(content=buf.getvalue()).json
+        self.assertEqual((rotated["width"], rotated["height"]), (1080,1350))
 
     def test_writer_branch_uses_caption_and_requires_review(self):
         cid = self.campaign()
@@ -355,6 +411,87 @@ class RelayTests(unittest.TestCase):
         self.assertEqual(plan["run"]["output"]["count"],0)
         self.assertEqual(plan["run"]["steps"][2]["output"]["exclusions"][0]["reason"],"Expired")
 
+    def test_bulk_delete_campaigns_and_all_jobs(self):
+        first = self.campaign()
+        self.plan(first)
+        self.post(f"/campaigns/{first}/start")
+        with store.db(True) as c:
+            c.execute("UPDATE jobs SET due=? WHERE campaign_id=?", (store.stamp(-5),first))
+        worker.tick()
+        self.post(f"/campaigns/{first}/pause")
+        saved = self.get("/campaigns/"+first)
+        second = self.post(f"/campaigns/{first}/duplicate",{},201)["id"]
+        keep = self.post(f"/campaigns/{first}/duplicate",{},201)["id"]
+        self.plan(keep)
+        self.post(f"/campaigns/{keep}/start")
+        payload = {"environment":"simulation","ids":[first,second],"job_count":3,"confirm":"DELETE"}
+        self.post("/campaigns/delete",dict(payload,confirm=""),400)
+        self.post("/campaigns/delete",dict(payload,environment="live"),409)
+        self.post("/campaigns/delete",dict(payload,job_count=0),409)
+        result = self.post("/campaigns/delete",payload)
+        self.assertEqual(result, {"deleted":2,"jobs":3})
+        for cid in (first,second):
+            self.get("/campaigns/"+cid,404)
+        self.assertEqual(len(self.get("/campaigns/"+keep)["jobs"]),3)
+        self.assertEqual(len(self.get("/jobs?campaign="+first)),0)
+        self.get("/assets/"+saved["assets"][0]["id"])
+        self.assertEqual(len(self.get("/accounts")),250)
+        with store.db() as c:
+            self.assertFalse(c.execute("PRAGMA foreign_key_check").fetchall())
+            for table in ("attempts","metrics"):
+                self.assertEqual(sum(c.execute("SELECT count(*) FROM "+table+" WHERE job_id=?", (job["id"],)).fetchone()[0] for job in saved["jobs"]),0)
+
+    def test_cancel_all_53_scheduled_jobs_across_pages(self):
+        accounts = [a["id"] for a in self.get("/accounts") if a["status"] == "Ready"][:53]
+        cid = self.campaign(budget=1000000000,accounts=accounts)
+        self.plan(cid)
+        self.post(f"/campaigns/{cid}/schedule")
+        ids = [job["id"] for job in self.get("/jobs?campaign="+cid)]
+        result = self.post("/jobs/cancel-selected", {"ids":ids,"environment":"simulation","confirm":"CANCEL"})
+        self.assertEqual(result, {"cancelled":53})
+        self.assertEqual(self.get("/campaigns/"+cid)["state"],"Cancelled")
+        self.assertEqual({j["state"] for j in self.get("/jobs?campaign="+cid)}, {"Cancelled"})
+
+    def test_bulk_cancel_and_delete_are_atomic_during_processing(self):
+        cid = self.campaign()
+        self.plan(cid)
+        self.post(f"/campaigns/{cid}/start")
+        ids = [j["id"] for j in self.get("/jobs?campaign="+cid)]
+        other = self.post(f"/campaigns/{cid}/duplicate",{},201)["id"]
+        with store.db(True) as c:
+            c.execute("UPDATE jobs SET state='Processing' WHERE id=?", (ids[0],))
+        self.post("/campaigns/delete", {"environment":"simulation","ids":[other,cid],"job_count":3,"confirm":"DELETE"},409)
+        self.get("/campaigns/"+other)
+        payload = {"ids":ids,"environment":"simulation","confirm":"CANCEL"}
+        self.post("/jobs/cancel-selected",payload,409)
+        self.post("/jobs/cancel-selected",dict(payload,ids=[]),400)
+        self.post("/jobs/cancel-selected",dict(payload,ids=ids[1:],environment="live"),409)
+        self.assertEqual(self.post("/jobs/cancel-selected",dict(payload,ids=ids[1:])),{"cancelled":2})
+        self.assertCountEqual([j["state"] for j in self.get("/jobs?campaign="+cid)],["Processing","Cancelled","Cancelled"])
+
+    def test_bulk_delete_removes_released_comment(self):
+        from relay.storyboard import release_comment
+        cid = self.campaign()
+        self.plan(cid)
+        self.post(f"/campaigns/{cid}/start")
+        job = self.get("/jobs?campaign="+cid)[0]
+        self.post(f"/campaigns/{cid}/story", {"kind":"comment","job_id":job["id"],
+                  "text":"Scheduled comment","due":store.stamp(600),"approved":True})
+        with store.db(True) as c:
+            c.execute("UPDATE jobs SET state='Verified',external_id='test-post' WHERE id=?", (job["id"],))
+            c.execute("UPDATE story_comments SET due=?", (store.stamp(-5),))
+            release_comment(c,False)
+            self.assertEqual(c.execute("SELECT count(*) FROM engagement_items").fetchone()[0],1)
+            c.execute("UPDATE engagement_items SET status='Sending'")
+        payload = {"ids":[cid],"environment":"simulation","job_count":3,"confirm":"DELETE"}
+        self.post("/campaigns/delete", payload,409)
+        with store.db(True) as c:
+            c.execute("UPDATE engagement_items SET status='Approved'")
+        self.post("/campaigns/delete", payload)
+        with store.db() as c:
+            self.assertFalse(c.execute("SELECT * FROM engagement_items").fetchall())
+            self.assertFalse(c.execute("SELECT * FROM story_comments").fetchall())
+
     def test_emergency_pause_cancel(self):
         cid=self.campaign()
         self.plan(cid)
@@ -522,15 +659,74 @@ class RelayTests(unittest.TestCase):
         self.assertIn("Model advice unavailable",record["run"]["output"]["model_advice"]["summary"])
         self.assertEqual(record["jobs"],[])
 
+    def test_worker_heartbeat_renews_only_the_active_attempt(self):
+        from unittest.mock import Mock
+        cid = self.campaign()
+        self.plan(cid)
+        self.post(f"/campaigns/{cid}/start")
+        with store.db(True) as c:
+            job = store.one(c, "SELECT * FROM jobs WHERE campaign_id=?", (cid,))
+            c.execute("UPDATE jobs SET state='Processing',lease=? WHERE id=?", (store.stamp(-10), job["id"]))
+            store.set_setting(c, "heartbeat", store.stamp(-60))
+        stop = Mock()
+        stop.wait.side_effect = [False, True]
+        worker.heartbeat_loop(stop, job)
+        with store.db() as c:
+            self.assertTrue(store.worker_online(store.setting(c, "heartbeat")))
+            lease = store.one(c, "SELECT lease FROM jobs WHERE id=?", (job["id"],))["lease"]
+            self.assertGreater(lease, store.stamp(85))
+        self.assertFalse(store.worker_online(store.stamp(-60)))
+
+    def start_live_job(self, second=False):
+        with store.db(True) as c:
+            c.execute("""INSERT INTO accounts(id,environment,handle,name,market,category,language,followers,reach,fee,status,external_id)
+                         VALUES ('live-1','live','test','Test creator','India','Watches','English',500,0,0,'Ready','111')""")
+            c.execute("INSERT INTO connections(account_id,token,scopes,expires,login_method,cloud_id,cloud_name) VALUES (?,?,?,?,'browserless','id','profile')",("live-1",b"encrypted","[]",store.stamp(3600)))
+            if second:
+                c.execute("""INSERT INTO accounts(id,environment,handle,name,market,category,language,followers,reach,fee,status,external_id)
+                             VALUES ('live-2','live','second','Second','India','Watches','English',500,0,0,'Ready','222')""")
+                c.execute("INSERT INTO connections(account_id,token,scopes,expires,login_method,cloud_id,cloud_name) VALUES (?,?,?,?,'browserless','id2','profile2')",("live-2",b"encrypted","[]",store.stamp(3600)))
+        cid=self.campaign(environment="live",accounts=["live-1","live-2"] if second else ["live-1"])
+        self.plan(cid)
+        self.post(f"/campaigns/{cid}/start",{"confirm":"PUBLISH LIVE"})
+        return cid
+
+    def test_interrupted_session_pauses_remaining_accounts(self):
+        with patch.dict(os.environ, {"META_LIVE_ENABLED":"1","META_TOKEN_KEY":"test"}):
+            cid = self.start_live_job(second=True)
+            with store.db(True) as c:
+                c.execute("UPDATE jobs SET due=? WHERE campaign_id=?", (store.stamp(-10), cid))
+            with patch.object(meta,"configured",return_value=True), patch.object(meta,"create_media",side_effect=meta.BrowserInterrupted()) as publish:
+                worker.tick()
+                worker.tick()
+                publish.assert_called_once()
+            cp = self.get("/campaigns/"+cid)
+            self.assertEqual(cp["state"], "Paused")
+            self.assertCountEqual([job["state"] for job in cp["jobs"]], ["Unknown outcome", "Scheduled"])
+            job = next(j for j in cp["jobs"] if j["state"]=="Unknown outcome")
+            detail = self.get("/jobs/"+job["id"])
+            self.assertFalse(detail["can_retry"])
+            self.assertEqual(detail["attempts"][0]["diagnostics"]["stage"], "browser_interrupted")
+
+    def test_crop_failure_allows_only_confirmed_manual_retry(self):
+        with patch.dict(os.environ, {"META_LIVE_ENABLED":"1","META_TOKEN_KEY":"test"}):
+            cid = self.start_live_job()
+            error = meta.BeforePublish("Stopped on Crop.", "image_crop")
+            with patch.object(meta,"configured",return_value=True), patch.object(meta,"create_media",side_effect=error) as publish:
+                worker.tick()
+                worker.tick()
+                publish.assert_called_once()
+            job = self.get(f"/campaigns/{cid}")["jobs"][0]
+            self.assertEqual(job["state"], "Failed")
+            detail = self.get("/jobs/" + job["id"])
+            self.assertTrue(detail["can_retry"])
+            self.assertEqual(detail["attempts"][0]["diagnostics"]["stage"], "image_crop")
+            self.assertIn("Failed before publishing", job["error"])
+            self.post("/jobs/"+job["id"]+"/retry",code=409)
+
     def test_timeout_is_marked_unknown_and_never_replayed(self):
         with patch.dict(os.environ,{"META_LIVE_ENABLED":"1","META_TOKEN_KEY":"test"}):
-            with store.db(True) as c:
-                c.execute("""INSERT INTO accounts(id,environment,handle,name,market,category,language,followers,reach,fee,status,external_id)
-                             VALUES ('live-1','live','test','Test creator','India','Watches','English',500,0,0,'Ready','111')""")
-                c.execute("INSERT INTO connections(account_id,token,scopes,expires,login_method,cloud_id,cloud_name) VALUES (?,?,?,?,'browserless','id','profile')",("live-1",b"encrypted","[]",store.stamp(3600)))
-            cid=self.campaign(environment="live",accounts=["live-1"])
-            self.plan(cid)
-            self.post(f"/campaigns/{cid}/start",{"confirm":"PUBLISH LIVE"})
+            cid = self.start_live_job()
             with patch.object(meta,"configured",return_value=True),patch.object(meta,"create_media",side_effect=meta.ProviderError("timeout",transient=True,uncertain=True)) as publish:
                 worker.tick();worker.tick()
                 publish.assert_called_once()

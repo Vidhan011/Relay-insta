@@ -4,7 +4,7 @@ import os
 from contextlib import contextmanager, suppress
 from urllib.parse import quote, urlsplit
 
-from .meta import ProviderError
+from .meta import BrowserCapacity, ProviderError
 
 BROWSERLESS_DEFAULT_ENDPOINT = "wss://production-sfo.browserless.io"
 DEFAULT_VIEWPORT = {"width": 1280, "height": 800}
@@ -27,7 +27,9 @@ def _browserless_url(profile_name=None, viewport=None):
     params = [f"token={quote(token, safe='')}"]
     if profile_name:
         params.append(f"profile={quote(profile_name, safe='')}")
-    timeout = os.getenv("BROWSERLESS_TIMEOUT_MS", "120000").strip()
+    # Omit the optional timeout to use the plan's session limit. An AI-driven
+    # upload can legitimately take longer than the former two-minute cap.
+    timeout = os.getenv("BROWSERLESS_TIMEOUT_MS", "").strip()
     if timeout.isdigit():
         params.append(f"timeout={timeout}")
     if viewport:
@@ -45,7 +47,10 @@ def persistent_context(profile_name):
     with sync_playwright() as pw:
         try:
             browser = pw.chromium.connect_over_cdp(url, timeout=20000)
-        except Exception:
+        except Exception as exc:
+            reason = str(exc).lower()
+            if any(code in reason for code in (" 429", "token limit", "concurrency limit", "too many requests")):
+                raise BrowserCapacity() from None
             raise ProviderError("Browserless connection failed. Check the token, profile and quota.") from None
         try:
             if not browser.contexts:

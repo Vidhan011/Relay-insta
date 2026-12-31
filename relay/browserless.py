@@ -4,9 +4,9 @@ import os
 
 import httpx
 
-from . import meta
+from . import activity, meta
 from .browser_runtime import endpoint
-from .db import db, dump, emit, one, rows, stamp, uid
+from .db import db, dump, emit, load, one, rows, set_setting, setting, stamp, uid
 from .igbrowser import ops, profile
 from .workflow import Rejected
 
@@ -33,6 +33,8 @@ def inventory():
                 if len(page) < 100:
                     return found
     except httpx.HTTPStatusError as exc:
+        if exc.response.status_code == 429:
+            raise meta.BrowserCapacity() from None
         raise meta.ProviderError(f"Browserless returned HTTP {exc.response.status_code}. Check token and quota.") from None
     except (httpx.HTTPError, TypeError, ValueError, KeyError):
         raise meta.ProviderError("Cannot read Browserless profiles. Check connectivity and endpoint.") from None
@@ -51,7 +53,9 @@ def sync():
             key = row["cloud_id"]
             if profiles.get(key, {}).get("name") != row["cloud_name"]:
                 review(c, key, "Profile missing or renamed. Verify the current profile in Accounts.")
-    return {"profiles": list(profiles.values())}
+        snapshot = {"profiles": list(profiles.values()), "synced_at": stamp()}
+        set_setting(c, "browserless_inventory", dump(snapshot))
+    return snapshot
 
 
 def connect_browser(identity, key, name):
@@ -105,6 +109,9 @@ def verify(key):
             profile.ensure_signed_in(ctx, page, user)
         aid = connect_browser(identity, key, item["name"])
         return {"account_id": aid, "handle": identity["username"]}
+    except meta.BrowserCapacity:
+        # Provider limits say nothing about the Instagram login.
+        raise
     except (meta.ProviderError, Rejected) as exc:
         message = str(exc)
     except Exception:
@@ -115,13 +122,28 @@ def verify(key):
 
 
 def register(app, api, body):
+    @app.get(api + "/browserless/activity")
+    def browser_activity():
+        return {"active": activity.current()}
+
+    @app.get(api + "/browserless/profiles")
+    def saved_profiles():
+        with db() as c:
+            return load(setting(c, "browserless_inventory", '{"profiles":null}'))
+
     @app.post(api + "/browserless/sync")
     def sync_profiles():
-        return sync()
+        with activity.interactive("inventory", "Syncing Browserless profiles"):
+            return sync()
 
     @app.post(api + "/browserless/verify")
     def verify_profile():
-        return verify(body().get("id"))
+        key = body().get("id")
+        with db() as c:
+            saved = load(setting(c, "browserless_inventory", '{"profiles":[]}'))
+            name = next((p["name"] for p in saved["profiles"] if p["id"] == key), "profile")
+        with activity.interactive("verify", f"Verifying {name}"):
+            return verify(key)
 
 
 if __name__ == "__main__":

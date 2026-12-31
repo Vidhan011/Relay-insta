@@ -24,15 +24,35 @@ import time
 from pathlib import Path
 from urllib.parse import urlparse
 
-from ..meta import ProviderError
+from playwright.sync_api import Error as PlaywrightError
+
+from ..meta import BeforePublish, BrowserInterrupted, ProviderError
 from ..studio import claude
 from .profile import REAUTH, on_security_page
 
 LOG = logging.getLogger("relay.igbrowser.agent")
 
-DISABLED = ("zoom", "hold_key", "left_click_drag", "left_mouse_down", "left_mouse_up", "middle_click")
-TOOLSET = {"type": "computer_toolset_20260801", "configs": {name: {"enabled": False} for name in DISABLED}}
-HALT = "Not executed: an earlier computer action in this turn failed."
+# Use ordinary client tools through OpenRouter. The local executor enforces permissions.
+def _tool(name, **properties):
+    return {"name": name, "description": name.replace("_", " ") + " in the current browser window.",
+            "input_schema": {"type": "object", "properties": properties,
+                             "required": list(properties), "additionalProperties": False}}
+
+
+_POINT = {"type": "array", "items": {"type": "integer"}, "minItems": 2, "maxItems": 2,
+          "description": "[x, y] in screenshot pixels"}
+TOOLS = [
+    _tool("screenshot"), _tool("cursor_position"),
+    *[_tool(name, coordinate=_POINT) for name in
+      ("left_click", "right_click", "double_click", "triple_click", "mouse_move")],
+    _tool("scroll", coordinate=_POINT, scroll_direction={"type": "string", "enum": ["up", "down", "left", "right"]},
+          scroll_amount={"type": "integer", "minimum": 1, "maximum": 15}),
+    _tool("type", text={"type": "string", "description": "Exact approved text"}),
+    _tool("key", text={"type": "string", "description": "Key such as Enter, Tab, Escape"}),
+    _tool("wait", duration={"type": "number", "description": "Seconds, up to 10"}),
+]
+TOOL_NAMES = {tool["name"] for tool in TOOLS}
+HALT = "Not executed. Inspect the latest screen before continuing."
 
 _KEYS = {"return": "Enter", "enter": "Enter", "kp_enter": "Enter", "tab": "Tab", "escape": "Escape", "esc": "Escape",
          "backspace": "Backspace", "delete": "Delete", "left": "ArrowLeft", "right": "ArrowRight", "up": "ArrowUp",
@@ -101,6 +121,8 @@ class Executor:
         self.budget = TypingBudget(allowed_texts)
         self.upload = upload
         self.uploaded = False
+        self.crop_pending = False
+        self.past_crop = False
         self.cursor = (0, 0)
         self.violations = 0
         page.on("filechooser", self._choose)
@@ -108,13 +130,67 @@ class Executor:
     def _choose(self, chooser):
         if self.upload and not self.uploaded:
             path = Path(self.upload)
+            self.uploaded = True
             chooser.set_files({"name": path.name, "buffer": path.read_bytes(),
                                "mimeType": mimetypes.guess_type(path.name)[0] or "application/octet-stream"})
-            self.uploaded = True
+            self.crop_pending = path.suffix.lower() in (".jpg", ".jpeg", ".png", ".webp")
         else:
             LOG.warning("Refused a file chooser: no approved upload is pending.")
 
+    def prepare_photo(self):
+        """Only open the composer and attach the approved photo. Stop at preview."""
+        if not self.upload or Path(self.upload).suffix.lower() not in (".jpg", ".jpeg", ".png", ".webp"):
+            return
+        try:
+            dialog = self.page.locator('[role="dialog"]:visible')
+            if dialog.count():
+                return
+            self.page.locator('svg[aria-label="New post" i], svg[aria-label="Create" i]').click(timeout=2500)
+            self.check_page()
+            # Never click an arbitrary "Post" button on a feed or comment.
+            if not dialog.count():
+                self.page.get_by_role("menuitem", name="Post", exact=True).click(timeout=1500)
+                self.check_page()
+            composer = dialog.filter(has=self.page.get_by_text("Create new post", exact=True))
+            composer.get_by_text("Select from computer", exact=True).click(timeout=2500)
+            self.page.wait_for_timeout(350)
+        except PlaywrightError:
+            LOG.info("Composer controls require visual navigation")
+        self.check_page()
+
+    def crop_dialog(self):
+        return self.page.locator('[role="dialog"]:visible').filter(
+            has=self.page.get_by_text("Crop", exact=True)).filter(
+            has=self.page.get_by_text("Next", exact=True))
+
+    def on_crop_screen(self):
+        try:
+            dialog = self.crop_dialog()
+            return (dialog.get_by_text("Crop", exact=True).is_visible()
+                    and dialog.get_by_text("Next", exact=True).is_visible()
+                    and not dialog.get_by_text("Share", exact=True).is_visible())
+        except Exception:
+            return False
+
+    def select_original(self):
+        # Try the labelled controls first. The next screenshot lets the agent
+        # verify the result or use the visual crop menu on other UI variants.
+        self.crop_pending = False
+        self.check_page()
+        try:
+            dialog = self.crop_dialog()
+            control = dialog.locator('svg[aria-label*="crop" i], svg[aria-label*="aspect ratio" i], '
+                                     'button[aria-label*="crop" i], [role="button"][aria-label*="aspect ratio" i]')
+            control.first.click(timeout=4000)
+            dialog.get_by_text("Original", exact=True).click(timeout=1500)
+            self.page.wait_for_timeout(350)
+        except Exception:
+            LOG.info("Original aspect ratio needs visual selection")
+        self.check_page()
+
     def screenshot(self):
+        if self.crop_pending:
+            self.select_original()
         png = self.page.screenshot(type="png")
         return {"type": "image", "source": {"type": "base64", "media_type": "image/png",
                                             "data": base64.b64encode(png).decode()}}
@@ -124,7 +200,7 @@ class Executor:
             if extra is not self.page:
                 extra.close()
         if self.page.is_closed():
-            raise Abort("The browser window was closed during the action.", uncertain=self.budget.typed)
+            raise BrowserInterrupted()
         url = self.page.url
         if on_security_page(url):
             raise Abort(REAUTH, uncertain=self.budget.typed)
@@ -157,6 +233,9 @@ class Executor:
     def run(self, name, inp):
         """Execute one member call. Returns tool_result content."""
         page = self.page
+        if self.uploaded and name not in ("screenshot", "cursor_position", "wait", "mouse_move"):
+            if not self.past_crop and not self.on_crop_screen():
+                self.past_crop = True
         if name == "screenshot":
             return [self.screenshot()]
         if name == "cursor_position":
@@ -186,7 +265,11 @@ class Executor:
         elif name == "type":
             text = str(inp.get("text") or "")
             self.budget.take(text)
-            page.keyboard.type(text, delay=25)
+            if self.upload and len(text) > 80:
+                # One input event preserves emoji and avoids 25 ms per character.
+                page.keyboard.insert_text(text)
+            else:
+                page.keyboard.type(text, delay=25)
         elif name == "key":
             key = map_key(inp.get("text"))
             for _ in range(max(1, min(int(inp.get("repeat") or 1), 30))):
@@ -224,23 +307,34 @@ def run(ctx, page, *, handle, task, allowed_texts, upload=None, max_turns=40, ti
     Raises ProviderError; uncertain=True once approved text may have been entered.
     """
     if not claude.available():
-        raise ProviderError("Browser actions need Claude. Set ANTHROPIC_API_KEY and restart RELAY.")
+        raise ProviderError("Browser actions need Claude. Set OP_API_KEY and restart RELAY.")
     import anthropic
     ex = Executor(ctx, page, allowed_texts, upload)
     ex.check_page()
+    if upload:
+        ex.prepare_photo()
+        if ex.uploaded:
+            task = ("Relay already attached the approved file. Skip Create and upload. "
+                    "Continue from the current preview and verify the crop.\n" + task)
+        else:
+            task = "Continue from the visible screen, skipping any completed navigation steps.\n" + task
     messages = [{"role": "user", "content": [{"type": "text", "text": task}, ex.screenshot()]}]
     deadline = time.monotonic() + time_limit
-    for _ in range(max_turns):
+    for turn in range(max_turns):
         if time.monotonic() > deadline:
             raise Abort("The browser action took too long and was stopped.", uncertain=ex.budget.typed)
         try:
             response = claude.client().messages.create(
                 model=claude.MODEL, max_tokens=16000, system=SYSTEM.format(handle=handle),
                 thinking={"type": "adaptive"}, output_config={"effort": effort},
-                tools=[TOOLSET], messages=messages)
+                tools=TOOLS, messages=messages)
         except anthropic.APIError as error:
-            raise ProviderError(f"Claude could not run the browser action ({error.__class__.__name__}).",
-                                transient=True, uncertain=ex.budget.typed) from None
+            if upload and turn == 0:
+                raise BeforePublish(claude.request_error(error), "browser_setup") from None
+            raise ProviderError(claude.request_error(error),
+                                transient=not isinstance(error, anthropic.BadRequestError),
+                                uncertain=ex.budget.typed) from None
+        ex.check_page()
         messages.append({"role": "assistant", "content": response.content})
         if response.stop_reason == "refusal":
             raise ProviderError("Claude declined this browser action.", uncertain=ex.budget.typed)
@@ -249,21 +343,27 @@ def run(ctx, page, *, handle, task, allowed_texts, upload=None, max_turns=40, ti
             text = "".join(b.text for b in response.content if b.type == "text").strip()
             if text.upper().startswith("DONE"):
                 return text
+            if ex.uploaded and not ex.past_crop and not ex.budget.typed and ex.on_crop_screen():
+                raise BeforePublish("Stopped on Instagram’s crop screen. " + text[:300], "image_crop")
             raise ProviderError("The browser action did not finish: " + (text[:300] or "no answer."),
                                 uncertain=ex.budget.typed)
-        results, failed = [], False
+        results, halted = [], False
         for block in uses:
-            result = {"type": "tool_result", "tool_use_id": block.id, "toolset_name": "computer"}
-            if failed:
+            result = {"type": "tool_result", "tool_use_id": block.id}
+            if halted:
                 results.append({**result, "is_error": True, "content": HALT})
                 continue
-            if getattr(block, "toolset_name", None) != "computer":
+            if block.name not in TOOL_NAMES:
                 results.append({**result, "is_error": True, "content": "Unknown tool."})
-                failed = True
+                halted = True
                 continue
             try:
                 content = ex.run(block.name, _input(block))
                 ex.check_page()
+                if ex.crop_pending:
+                    # Discard queued clicks based on the pre-upload screen.
+                    content = [ex.screenshot()]
+                    halted = True
                 results.append({**result, "content": content})
             except Violation as violation:
                 ex.violations += 1
@@ -271,13 +371,14 @@ def run(ctx, page, *, handle, task, allowed_texts, upload=None, max_turns=40, ti
                     raise Abort("Stopped: Claude repeatedly asked for actions outside the approved task.",
                                 uncertain=ex.budget.typed)
                 results.append({**result, "is_error": True, "content": f"Refused: {violation}"})
-                failed = True
-            except Abort:
+                halted = True
+            except (Abort, BrowserInterrupted):
                 raise
-            except Exception as error:  # Playwright errors: report and let Claude re-look
+            except Exception as error:  # Only recover if the page is still usable.
+                ex.check_page()
                 results.append({**result, "is_error": True, "content": f"Error: {error.__class__.__name__}"})
-                failed = True
-        if results and not any(isinstance(r.get("content"), list) for r in results) and not failed:
+                halted = True
+        if results and not any(isinstance(r.get("content"), list) for r in results) and not halted:
             results[-1]["content"] = [{"type": "text", "text": "OK"}, ex.screenshot()]
         messages.append({"role": "user", "content": results})
     raise Abort("The browser action used its step budget without finishing.", uncertain=ex.budget.typed)

@@ -17,7 +17,7 @@ from flask import Flask, abort, jsonify, render_template_string, request, send_f
 from werkzeug.exceptions import HTTPException
 
 from . import media, meta, storyboard, browserless
-from .db import MEDIA, ROOT, db, dump, emit, load, now, one, rows, set_setting, setting, stamp, uid
+from .db import worker_online, MEDIA, ROOT, db, dump, emit, load, now, one, rows, set_setting, setting, stamp, uid
 from .seed import seed, seed_records
 from .openapi import spec
 from .lifecycle import lifecycle
@@ -81,7 +81,7 @@ def reject(err):
 
 @app.errorhandler(meta.ProviderError)
 def provider_error(err):
-    return jsonify(error=str(err)),502
+    return jsonify(error=str(err)),429 if isinstance(err, meta.BrowserCapacity) else 502
 
 @app.errorhandler(HTTPException)
 def http_error(err):
@@ -154,7 +154,7 @@ def operations_status():
     snapshots=sorted((DATA/'snapshots').glob('????-??-??.sqlite'))
     with db() as c:
         beat=setting(c,"heartbeat")
-        return {"browserless":bool(os.getenv("BROWSERLESS_TOKEN")), "model":studio_claude.MODEL if studio_claude.available() else None, "worker_online":bool(beat and beat>=stamp(-90)), "heartbeat":beat,
+        return {"browserless":bool(os.getenv("BROWSERLESS_TOKEN")), "model":studio_claude.MODEL if studio_claude.available() else None, "worker_online":worker_online(beat), "heartbeat":beat,
                 "last_snapshot":snapshots[-1].stem if snapshots else None,
                 "snapshots":len(snapshots),"live_publishing":os.getenv("META_LIVE_ENABLED")=="1",
                 "unverified":one(c,"SELECT count(*) n FROM jobs j JOIN campaigns cp ON cp.id=j.campaign_id WHERE cp.environment='live' AND j.state='Unknown outcome'")['n']}
@@ -268,6 +268,66 @@ def campaigns():
             return jsonify(campaign_rows(c,environment()))
     with db(True) as c:
         return jsonify(campaign_input(c,body())),201
+
+def bulk_selection(c, confirmation):
+    data = body()
+    ids = id_list(data, "ids", 50000)
+    env = data.get("environment")
+    if not ids or env not in ("simulation", "live") or data.get("confirm") != confirmation:
+        raise Rejected("Select records in one workspace and confirm the action.", 400)
+    c.execute("CREATE TEMP TABLE selected_ids(id TEXT PRIMARY KEY)")
+    c.executemany("INSERT INTO selected_ids VALUES (?)", [(key,) for key in ids])
+    return env, ids
+
+
+@app.post(API+"/campaigns/delete")
+def delete_campaigns():
+    with db(True) as c:
+        env, ids = bulk_selection(c, "DELETE")
+        selected = "SELECT id FROM selected_ids"
+        jobs = f"SELECT id FROM jobs WHERE campaign_id IN ({selected})"
+        runs = f"SELECT id FROM runs WHERE campaign_id IN ({selected})"
+        comments = f"SELECT item_id FROM story_comments WHERE campaign_id IN ({selected})"
+        count = one(c, f"SELECT COUNT(*) n FROM campaigns WHERE environment=? AND id IN ({selected})", (env,))
+        if count["n"] != len(ids):
+            raise Rejected("Campaign selection changed. Refresh and select again.")
+        if (one(c, f"SELECT 1 FROM jobs WHERE campaign_id IN ({selected}) AND state='Processing'")
+                or one(c, f"SELECT 1 FROM engagement_items WHERE id IN ({comments}) AND status='Sending'")):
+            raise Rejected("A selected campaign is sending a post or comment. Pause it and wait for delivery to finish.")
+        total = one(c, f"SELECT COUNT(*) n FROM jobs WHERE campaign_id IN ({selected})")["n"]
+        if body().get("job_count") != total:
+            raise Rejected("The job count changed. Review the selection before deleting.")
+        # A released comment can still be queued outside the storyboard. Keep sent history.
+        c.execute(f"DELETE FROM engagement_items WHERE id IN ({comments}) AND status!='Sent'")
+        c.execute(f"UPDATE studio_drafts SET campaign_id=NULL WHERE campaign_id IN ({selected})")
+        c.execute(f"DELETE FROM events WHERE campaign_id IN ({selected}) OR job_id IN ({jobs})")
+        for table, column, scope in [
+            ("metrics", "job_id", jobs), ("attempts", "job_id", jobs), ("steps", "run_id", runs),
+            ("jobs", "campaign_id", selected), ("assignments", "campaign_id", selected),
+            ("approvals", "campaign_id", selected), ("runs", "campaign_id", selected),
+            ("selections", "campaign_id", selected), ("campaign_assets", "campaign_id", selected),
+            ("campaigns", "id", selected),
+        ]:
+            c.execute(f"DELETE FROM {table} WHERE {column} IN ({scope})")
+        return {"deleted": len(ids), "jobs": total}
+
+
+@app.post(API+"/jobs/cancel-selected")
+def cancel_selected_jobs():
+    with db(True) as c:
+        env, ids = bulk_selection(c, "CANCEL")
+        targets = rows(c, """SELECT j.id,j.campaign_id FROM jobs j JOIN selected_ids s ON s.id=j.id
+                            JOIN campaigns cp ON cp.id=j.campaign_id WHERE cp.environment=?
+                            AND j.state IN ('Scheduled','Queued','Retry scheduled')""", (env,))
+        if len(targets) != len(ids):
+            raise Rejected("Some jobs changed or are already processing. Refresh and select again.")
+        c.execute("UPDATE jobs SET state='Cancelled',lease=NULL,updated=? WHERE id IN (SELECT id FROM selected_ids)", (stamp(),))
+        for job in targets:
+            emit(c, "job", "Job cancelled", job["campaign_id"], job["id"])
+        for cid in {job["campaign_id"] for job in targets}:
+            finalize(c, cid)
+        return {"cancelled": len(ids)}
+
 
 @app.route(API+"/campaigns/<cid>",methods=["GET","PATCH"])
 def campaign_detail(cid):
@@ -467,7 +527,7 @@ def upload():
         if bid:
             pick(c,"brands",bid)
         terms=creative_terms(form)
-        return media.insert_asset(c,file.read(media.SIZE+1),bid,short(form,"name",120,Path(file.filename or "Creative").stem[:120],True),
+        return media.upload_asset(c,file.read(media.SIZE+1),bid,short(form,"name",120,Path(file.filename or "Creative").stem[:120],True),
                                   short(form,"caption",2200),terms["disclosure"],terms["rights_until"],
                                   rights_basis=terms["rights_basis"],disclosure_mode=terms["disclosure_mode"]),201
 
@@ -625,7 +685,7 @@ def analytics(c,env,cid=None,days=30):
     heartbeat=setting(c,"heartbeat")
     return {"environment":env,"network":network,"metrics":{r["name"]:r["value"] for r in totals},"series":series,"jobs":status,
             "published":published,"scheduled":sum(status.get(k,0) for k in ("Scheduled","Queued","Retry scheduled","Processing")),
-            "spend":spend,"active":active,"pending":pending,"heartbeat":heartbeat,"worker_online":heartbeat>=stamp(-9),"worker_paused":setting(c,"worker_paused")=="1",
+            "spend":spend,"active":active,"pending":pending,"heartbeat":heartbeat,"worker_online":worker_online(heartbeat),"worker_paused":setting(c,"worker_paused")=="1",
             "emergency":setting(c,"emergency")=="1","campaigns":campaign_rows(c,env),"events":recent(c,env,cid,12),"days":days}
 
 def period():

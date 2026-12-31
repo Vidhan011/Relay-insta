@@ -1,3 +1,5 @@
+import {BulkActions,useSelection} from './bulk-actions.jsx';
+import {useRemember} from './common.jsx';
 import React,{useState} from 'react';
 import {
   ArrowUpDown,CalendarClock,ChevronDown,ChevronRight,CircleCheck,Clock3,FileText,Filter,
@@ -70,8 +72,10 @@ export function campaignColor(id){
   return 'hue-'+(n%6);
 }
 
-function CampaignCard({c,starred,toggleStar}){
-  return <article className={'library-card '+campaignColor(c.id)}>
+function CampaignCard({c,starred,toggleStar,selection}){
+  return <article className={'library-card '+campaignColor(c.id)} data-selected={selection.ids.has(c.id)}>
+    <input className="campaign-select" type="checkbox" aria-label={'Select '+c.id+' '+c.name}
+      checked={selection.ids.has(c.id)} onChange={()=>selection.toggle(c.id)}/>
     <a href={'#/campaigns/'+c.id} aria-label={c.name}>
       <Pipeline campaign={c}/>
       <div className="library-summary">
@@ -90,9 +94,10 @@ function CampaignCard({c,starred,toggleStar}){
   </article>;
 }
 
-export default function Campaigns({status:data,statusError:error,onCreate,starred,toggleStar}){
-  const [query,setQuery]=useState(''),[group,setGroup]=useState('All'),[filter,setFilter]=useState('');
-  const [sort,setSort]=useState('Priority'),[page,setPage]=useState(1);
+export default function Campaigns({env,status:data,statusError:error,onCreate,starred,toggleStar,invalidate,toast}){
+  const selection=useSelection();
+  const [query,setQuery]=useRemember(env+':campaigns:query',''),[group,setGroup]=useRemember(env+':campaigns:group','All'),[filter,setFilter]=useRemember(env+':campaigns:filter','');
+  const [sort,setSort]=useRemember(env+':campaigns:sort','Priority'),[page,setPage]=useState(1);
   const [list,setList]=useState(()=>localStorage.getItem('relay-view')==='list');
   if(!data)return <Load error={error}/>;
   const campaigns=data.campaigns;
@@ -100,7 +105,7 @@ export default function Campaigns({status:data,statusError:error,onCreate,starre
   const items=campaigns.filter(c=>tabs[group](c)&&(!filter||filter===c.state)&&
     [c.name,c.brand,c.id,c.objective].join(' ').toLowerCase().includes(query.trim().toLowerCase())).sort(sorters[sort]);
   const current=Math.min(page,Math.ceil(items.length/12)||1);
-  const changeGroup=value=>{setGroup(value);setPage(1);setFilter('');};
+  const changeGroup=value=>{selection.clear();setGroup(value);setPage(1);setFilter('');};
   const view=value=>{setList(value);localStorage.setItem('relay-view',value?'list':'grid');};
   return <section className="library">
     <header className="library-head"><h1>Campaigns</h1><Button icon={Plus} tone="primary" onClick={onCreate}>New campaign</Button></header>
@@ -109,7 +114,7 @@ export default function Campaigns({status:data,statusError:error,onCreate,starre
         {key==='Starred'&&<Star size={14}/>} {key}<span>{campaigns.filter(test).length}</span></button>)}
     </div>
     <div className="library-tools">
-      <SearchBox placeholder="Search campaigns…" value={query} onChange={v=>{setQuery(v);setPage(1);}}/>
+      <SearchBox placeholder="Search campaigns…" value={query} onChange={v=>{selection.clear();setQuery(v);setPage(1);}}/>
       <label className="select-tool"><Filter size={15}/><select aria-label="Campaign status" value={filter} onChange={e=>{changeGroup('All');setFilter(e.target.value);}}>
         <option value="">Status</option>{states.map(name=><option key={name}>{name}</option>)}</select><ChevronDown size={14}/></label>
       <label className="select-tool"><ArrowUpDown size={15}/><select aria-label="Sort campaigns" value={sort} onChange={e=>{setPage(1);setSort(e.target.value);}}>
@@ -118,8 +123,9 @@ export default function Campaigns({status:data,statusError:error,onCreate,starre
         <button className="icon-btn" aria-label="List view" title="List view" aria-pressed={list} onClick={()=>view(true)}><List size={18}/></button></div>
     </div>
     {error&&<p className="notice warning" role="alert">Refresh failed. Showing the last available campaigns.</p>}
+    <BulkActions campaigns {...{env,items,selection,invalidate,toast}} filtered={!!(query||filter||group!=='All')} afterChange={()=>setPage(1)}/>
     {items.length?<div className={list?'library-list':'library-grid'}>
-      {items.slice((current-1)*12,current*12).map(c=><CampaignCard key={c.id} c={c} starred={starred.includes(c.id)} toggleStar={toggleStar}/>)}
+      {items.slice((current-1)*12,current*12).map(c=><CampaignCard selection={selection} key={c.id} c={c} starred={starred.includes(c.id)} toggleStar={toggleStar}/>)}
       {!list&&!filter&&!query&&group==='All'&&items.length<12&&<button className="new-tile" onClick={onCreate}><span><Plus size={22}/></span>Create a campaign</button>}
     </div>:<div className="library-empty">
       <Empty icon={campaigns.length?Search:GitFork} title={!campaigns.length?'Start your first campaign':group==='Starred'?'No starred campaigns':'No matching campaigns'}

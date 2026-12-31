@@ -21,7 +21,7 @@ REAL_ASK_JSON = claude.ask_json  # saved before setUp patches it
 HEADERS = {"X-Relay-Action": "1"}
 API = "/api/v1"
 ACCOUNTS_YAML = """
-model: claude-opus-5-5
+model: anthropic/claude-sonnet-5.6
 accounts:
   - account_id: fitness_guru
     handle: ironpath_fit
@@ -77,7 +77,7 @@ class StudioTests(unittest.TestCase):
             patch("relay.worker.MEDIA", root / "media"),
             patch.dict(os.environ, {"RELAY_ACCESS_PASSWORD": "test-pw", "RELAY_SESSION_KEY": "s" * 32,
                                     "RELAY_SECURE_COOKIE": "1", "RELAY_REQUIRE_AUTH": "",
-                                    "ANTHROPIC_API_KEY": "", "ANTHROPIC_AUTH_TOKEN": "",
+                                    "OP_API_KEY": "", "ANTHROPIC_AUTH_TOKEN": "",
                                     "RELAY_CLAUDE_ENABLED": "1", "META_LIVE_ENABLED": "", "BROWSERLESS_TOKEN": "", "RELAY_SEED_DEMO": "1",
                                     "META_TOKEN_KEY": self.key}),
             patch.object(claude, "ask_json", side_effect=fake_claude),
@@ -189,6 +189,18 @@ class StudioTests(unittest.TestCase):
 
     # ------------------------------------------------------ draft → publish
 
+    def test_studio_links_fitted_image_and_retains_original_labels(self):
+        self.import_profiles()
+        draft = self.draft_for("ironpath_fit")
+        response = self.creative(draft["id"], file=(self.jpeg((360, 640)), "portrait.jpg"),
+                                 alt_text="Full portrait", ai_generated="1")
+        self.assertEqual(response.status_code, 201)
+        fitted = self.get("/assets/" + response.json["asset_id"])
+        original = self.get("/assets/" + fitted["version_of"])
+        self.assertEqual((fitted["width"], fitted["height"]), (1080, 1350))
+        for item in (original, fitted):
+            self.assertEqual((item["alt_text"], item["ai_generated"]), ("Full portrait", 1))
+
     def test_simulated_end_to_end_from_draft_to_verified_post(self):
         self.import_profiles()
         account = next(a for a in self.get("/accounts") if a["status"] == "Ready")
@@ -229,16 +241,16 @@ class StudioTests(unittest.TestCase):
         self.assertEqual(self.get(f"/campaigns/{cid}")["jobs"][0]["state"], "Verified")
         self.assertEqual(self.get(f"/studio/drafts/{draft['id']}")["campaign_state"], "Completed")
 
-    def test_claude_adapter_uses_structured_output_fallbacks_and_handles_refusal(self):
+    def test_claude_adapter_uses_openrouter_structured_output_and_handles_refusal(self):
         reply = NS(stop_reason="end_turn", content=[NS(type="thinking"), NS(type="text", text='{"summary": "ok"}')])
-        fake = NS(beta=NS(messages=NS(create=lambda **kw: (calls.append(kw), reply)[1])))
+        fake = NS(messages=NS(create=lambda **kw: (calls.append(kw), reply)[1]))
         calls = []
         with patch.object(claude, "client", return_value=fake):
             self.assertEqual(REAL_ASK_JSON("sys", "prompt", claude.ADVICE_SCHEMA), {"summary": "ok"})
             kw = calls[0]
-            self.assertEqual(kw["model"], "claude-opus-5-5")
+            self.assertEqual(kw["model"], "anthropic/claude-sonnet-5.6")
             self.assertEqual(kw["thinking"], {"type": "adaptive"})
-            self.assertEqual(kw["fallbacks"], "default")
+            self.assertNotIn("fallbacks", kw)
             self.assertEqual(kw["output_config"]["format"]["type"], "json_schema")
             reply.stop_reason = "refusal"
             with self.assertRaises(claude.ClaudeError):

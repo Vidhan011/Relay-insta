@@ -14,7 +14,7 @@ import os
 import re
 from datetime import datetime, timezone
 
-from .. import meta
+from .. import activity, meta
 from ..db import db, emit, one, rows, setting, stamp, uid
 from ..workflow import Rejected
 from . import claude
@@ -70,7 +70,29 @@ def _message(value):
 # ------------------------------------------------------------------- posts
 
 def sync_posts(account_id):
-    """Refresh this account's recent posts (live: from Instagram; simulation: verified publications)."""
+    """Concurrent requests must not launch multiple cloud sessions."""
+    with db() as c:
+        account = _account(c, account_id)
+    if account["environment"] == "simulation":
+        return _refresh_posts(account_id)
+    with activity.interactive("posts", f"Loading posts for @{account['handle']}"):
+        with db() as c:
+            latest = _account(c, account_id)
+            if (latest["posts_synced_at"] or "") > stamp(-30):
+                return {"synced": latest["posts_sync_count"], "cached": True}
+        try:
+            return _refresh_posts(account_id)
+        except Exception as exc:
+            # Never persist provider URLs or a token from a raw Playwright exception.
+            message = str(exc) if isinstance(exc, (meta.ProviderError, Rejected)) else "Could not refresh posts. Check Browserless availability."
+            with db(True) as c:
+                c.execute("UPDATE accounts SET posts_sync_error=? WHERE id=?", (message[:300], account_id))
+            if isinstance(exc, (meta.ProviderError, Rejected)):
+                raise
+            raise meta.ProviderError(message) from None
+
+
+def _refresh_posts(account_id):
     with db() as c:
         account = _account(c, account_id)
         conn = _connection(c, account)
@@ -81,8 +103,9 @@ def sync_posts(account_id):
                                          WHERE assignments.account_id=? AND jobs.state='Verified' AND jobs.external_id IS NOT NULL
                                          ORDER BY jobs.updated DESC LIMIT 20""", (account_id,))]
         else:
-            if not conn or not conn["token"]:
-                raise Rejected("Verify this profile in Accounts.")
+            issue = comment_issue(c, account)
+            if issue:
+                raise Rejected(issue)
             media = None
     if media is None:
         media = meta.list_media(account, conn)
@@ -94,7 +117,9 @@ def sync_posts(account_id):
                          posted=COALESCE(excluded.posted,engagement_posts.posted),owned=1""",
                       (uid("post"), account_id, str(m["id"]), (m.get("caption") or "")[:2200], m.get("permalink"),
                        m.get("timestamp"), stamp()))
-    return len(media)
+        c.execute("""UPDATE accounts SET posts_synced_at=?, posts_sync_count=?, posts_sync_error=NULL
+                     WHERE id=?""", (stamp(), len(media), account_id))
+    return {"synced": len(media), "cached": False}
 
 
 def update_post(c, post_id, data):
@@ -240,11 +265,14 @@ def draft_next():
     return True
 
 
-def item_list(c, environment, status=None):
+def item_list(c, environment, status=None, account_id=None):
     query = """SELECT engagement_items.*, engagement_posts.media_id, engagement_posts.caption, engagement_posts.permalink,
                engagement_posts.owned, accounts.handle FROM engagement_items JOIN engagement_posts ON engagement_posts.id=post_id
                JOIN accounts ON accounts.id=engagement_items.account_id WHERE accounts.environment=?"""
     args = [environment]
+    if account_id:
+        query += " AND engagement_items.account_id=?"
+        args.append(account_id)
     if status:
         query += " AND engagement_items.status IN (" + ",".join("?" * len(status)) + ")"
         args += status

@@ -1,3 +1,4 @@
+import {useRemember} from './common.jsx';
 import React,{useState} from 'react';
 import { Archive, Copy, Download, FileImage, LayoutGrid, List, Pencil, Scan, ShieldCheck, Upload } from 'lucide-react';
 import { API, api, Badge, Button, DataTable, Definition, Drawer, Empty, Field, LinkButton, Load, Modal, PageHead, Panel, SearchBox, useData } from './common.jsx';
@@ -7,7 +8,7 @@ import {AssetTermsFields,disclosureLabel,readAssetTerms,rightsLabel} from './ass
 export default function Creative({refresh,invalidate,toast,onAsset}){
   const {data,error}=useData('/assets',refresh);
   const brands=useData('/brands',refresh).data||[];
-  const [layout,setLayout]=useState('grid'),[search,setSearch]=useState(''),[type,setType]=useState(''),[upload,setUpload]=useState(false);
+  const [layout,setLayout]=useRemember('media:layout','grid'),[search,setSearch]=useState(''),[type,setType]=useRemember('media:type',''),[upload,setUpload]=useState(false);
   if(!data)return <Load error={error}/>;
   const items=data.filter(a=>(!type||a.media_type.startsWith(type))&&[a.name,a.brand,a.media_type,a.caption].join(' ').toLowerCase().includes(search.toLowerCase()));
   return <>
@@ -24,7 +25,7 @@ export default function Creative({refresh,invalidate,toast,onAsset}){
 
 export function AssetInspector({id,close,refresh,invalidate,toast,onAsset}){
   const {data:asset,error}=useData('/assets/'+id,refresh);
-  const [aspect,setAspect]=useState('4:5'),[busy,setBusy]=useState(false),[version,setVersion]=useState(false),[editing,setEditing]=useState(false),[termsError,setTermsError]=useState('');
+  const [aspect,setAspect]=useState('auto'),[busy,setBusy]=useState(false),[version,setVersion]=useState(false),[editing,setEditing]=useState(false),[termsError,setTermsError]=useState('');
   async function change(action,data={}){
     setBusy(true);
     try{const result=await api('/assets/'+id+'/'+action,'POST',data);invalidate();toast(action==='approve'?'Creative approved.':action==='archive'?'Creative archived.':'Draft creative version created.');if(action==='archive')close();else if(result.id!==id)onAsset(result.id);setVersion(false);}catch(err){toast(err.message,true);}finally{setBusy(false);}
@@ -52,13 +53,13 @@ export function AssetInspector({id,close,refresh,invalidate,toast,onAsset}){
       {asset.status!=='Archived'&&<Button icon={Pencil} onClick={()=>{setTermsError('');setEditing(true);}}>Edit rights & disclosure</Button>}
       {asset.status==='Draft'&&<Button tone="primary" icon={ShieldCheck} onClick={()=>change('approve')} disabled={busy}>Approve creative</Button>}
       <h3>Versions</h3><div className="stack">{asset.versions.map(a=><button key={a.id} className="item-button" onClick={()=>onAsset(a.id)}><span>{a.name}</span><Badge>{a.status}</Badge></button>)}</div>
-      {asset.media_type.startsWith('image/')&&<><h3>Aspect ratio conversion</h3><div className="inline"><select aria-label="Output aspect ratio" value={aspect} onChange={e=>setAspect(e.target.value)}>{['9:16','4:5','1:1','16:9'].map(r=><option key={r}>{r}</option>)}</select><Button icon={Scan} disabled={busy} onClick={()=>change('transform',{aspect})}>Create preview version</Button></div></>}
+      {asset.media_type.startsWith('image/')&&<><h3>Fit image to canvas</h3><p className="muted">Auto-fit keeps the entire image and adds matching borders where needed. Review the new JPEG before approving it.</p><div className="inline"><select aria-label="Output aspect ratio" value={aspect} onChange={e=>setAspect(e.target.value)}><option value="auto">Auto-fit for Instagram</option>{['9:16','4:5','1:1','16:9'].map(r=><option key={r}>{r}</option>)}</select><Button icon={Scan} disabled={busy} onClick={()=>change('transform',{aspect})}>Create preview version</Button></div></>}
       <div className="inline"><Button icon={Copy} onClick={()=>setVersion(true)}>Edit caption in new version</Button><Button icon={Archive} onClick={()=>change('archive')} disabled={busy}>Archive</Button></div>
       {editing&&<Modal title="Edit rights & disclosure" onClose={()=>setEditing(false)}><form className="dialog-body form-grid" onSubmit={saveTerms}>
         <AssetTermsFields asset={asset}/>
         {asset.status==='Approved'&&<p className="muted">Changing these terms returns the creative to Draft for a fresh approval and invalidates linked draft plans.</p>}
         {termsError&&<div className="form-error" role="alert">{termsError}</div>}
-        <div className="dialog-actions"><Button type="button" onClick={()=>setEditing(false)}>Cancel</Button><Button type="submit" tone="primary" disabled={busy}>Save terms</Button></div>
+        <div className="dialog-actions"><Button type="button" onClick={()=>setEditing(false)}>Cancel</Button><Button type="submit" tone="primary" busy={busy}>Save terms</Button></div>
       </form></Modal>}
       {version&&<Modal title="Create creative version" onClose={()=>setVersion(false)}><form className="dialog-body form-grid" onSubmit={e=>{e.preventDefault();const f=new FormData(e.currentTarget);change('versions',{...Object.fromEntries(f),...readAssetTerms(f)});}}>
         <Field label="Name"><input maxLength={120} required name="name" defaultValue={asset.name.slice(0,108)+' · New version'}/></Field><Field label="Caption"><textarea name="caption" defaultValue={asset.caption} rows={4}/></Field><AssetTermsFields asset={asset}/><div className="dialog-actions"><Button type="submit" tone="primary" disabled={busy}>Save as draft</Button></div></form></Modal>}

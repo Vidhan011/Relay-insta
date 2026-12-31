@@ -51,9 +51,9 @@ def asset_issues(asset, cp, scheduled):
             issues.append(f"Usage rights expire on {asset['rights_until']} IST. Renew the rights or select a creative valid on {local_day} IST.")
     if cp["environment"]=="live":
         if asset["media_type"] not in ("image/jpeg","video/mp4"):
-            issues.append("Upload a JPEG or MP4 for live Instagram publishing.")
+            issues.append("Use Auto-fit for a still image or upload a JPEG or MP4 for live Instagram publishing.")
         if asset["media_type"]=="image/jpeg" and asset["width"] and asset["height"] and not 0.8<=asset["width"]/asset["height"]<=1.91:
-            issues.append("Crop the JPEG to an aspect ratio from 4:5 through 1.91:1 for live publishing.")
+            issues.append("Use Auto-fit in the creative preview to fix the aspect ratio. Approve and select the fitted version.")
     return issues
 
 def asset_issue(asset,cp,scheduled):

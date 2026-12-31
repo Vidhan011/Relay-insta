@@ -1,3 +1,4 @@
+import {useRemember} from './common.jsx';
 import React,{useEffect,useState} from 'react';
 import {CalendarDays,Check,ImagePlus,Instagram,PenLine,MessageCircle,Plus,Sparkles,Trash2,Workflow} from 'lucide-react';
 const CampaignFlow=React.lazy(()=>import('./campaign-flow.jsx'));
@@ -6,28 +7,32 @@ import {AssetTermsFields} from './asset-terms.jsx';
 
 export function NewWorkspace({env,onDone,onAdvanced}){
   const brands=useData('/brands').data||[];
-  const [brand,setBrand]=useState(''),[error,setError]=useState(''),[busy,setBusy]=useState(false);
+  const [brief,remember]=useRemember(env+':new-brief',{});
+  const [brand,setBrand]=useState(brief.brand_id||''),[error,setError]=useState(''),[busy,setBusy]=useState(false);
   async function create(e){
     e.preventDefault();
     const form=new FormData(e.currentTarget);
     setBusy(true);
     try{
       const brand_id=brand||(await api('/brands','POST',{name:form.get('brand')})).id;
-      setBrand(brand_id);
+      setBrand(brand_id);remember(prev=>({...prev,brand_id}));
       const cp=await api('/campaigns','POST',{name:form.get('name'),brief:form.get('brief'),brand_id,
         environment:env,objective:'Brand awareness',budget:0,options:{publication_type:'unpaid_editorial',
           editorial_confirmed:true,rights_confirmed:true,creator_fee:0}});
-      onDone(cp.id);
+      remember(null);onDone(cp.id);
     }catch(err){setError(err.message);}finally{setBusy(false);}
   }
-  return <form className="dialog-body form-grid" onSubmit={create}>
-    <Field label="Campaign name"><input required autoFocus name="name" maxLength={100} placeholder="Spring collection"/></Field>
-    <Field label="Brand"><select value={brand} onChange={e=>setBrand(e.target.value)}><option value="">Create a brand</option>{brands.map(b=><option key={b.id} value={b.id}>{b.name}</option>)}</select></Field>
-    {!brand&&<Field label="Brand name"><input required name="brand" maxLength={100}/></Field>}
-    <Field label="Brief"><textarea name="brief" rows="3" required maxLength={6000} placeholder="What story should the posts tell?"/></Field>
+  return <form className="dialog-body form-grid" onSubmit={create} onChange={e=>{
+    const input=e.target;
+    if(input.name)remember(prev=>({...prev,[input.name]:input.value}));
+  }}>
+    <Field label="Campaign name"><input required autoFocus name="name" defaultValue={brief.name} maxLength={100} placeholder="Spring collection"/></Field>
+    <Field label="Brand"><select value={brand} onChange={e=>{setBrand(e.target.value);remember(prev=>({...prev,brand_id:e.target.value}));}}><option value="">Create a brand</option>{brands.map(b=><option key={b.id} value={b.id}>{b.name}</option>)}</select></Field>
+    {!brand&&<Field label="Brand name"><input required name="brand" defaultValue={brief.brand} maxLength={100}/></Field>}
+    <Field label="Brief"><textarea name="brief" defaultValue={brief.brief} rows="3" required maxLength={6000} placeholder="What story should the posts tell?"/></Field>
     <label className="story-check"><input type="checkbox" required/>I’ll use this campaign for unpaid, unsponsored posts on accounts we own, with media we have rights to publish.</label>
     {error&&<p className="form-error">{error}</p>}
-    <div className="dialog-actions"><Button type="button" onClick={onAdvanced}>Sponsored or advanced</Button><Button tone="primary" disabled={busy}>Create workspace</Button></div>
+    <div className="dialog-actions"><Button type="button" onClick={onAdvanced}>Sponsored or advanced</Button><Button tone="primary" busy={busy}>Create workspace</Button></div>
   </form>;
 }
 
@@ -106,7 +111,8 @@ function Composer({cp,card,posts,close,save}){
   const [commenter,setCommenter]=useState(card.commenter_id||'');
   const library=useData(post?'/assets':null);
   const [account,setAccount]=useState(card.account_id||'');
-  const [text,setText]=useState(card.caption||card.message||''),[asset,setAsset]=useState(card.asset_id||'');
+  const draftKey=['story',cp.id,card.kind,card.id||card.parent?.id||'new',card.updated||''].join(':');
+  const [text,setText]=useRemember(draftKey,card.caption||card.message||''),[asset,setAsset]=useState(card.asset_id||'');
   const [file,setFile]=useState(null),[uploaded,setUploaded]=useState(null);
   const [busy,setBusy]=useState(false),[error,setError]=useState(''),[remove,setRemove]=useState(false);
   const media=(library.data||[]).filter(a=>(!a.brand_id||a.brand_id===cp.brand_id)&&a.media_type!=='application/pdf');
@@ -145,7 +151,7 @@ function Composer({cp,card,posts,close,save}){
         ...(generate&&{[card.kind+'_writer']:writer}),
         ...(generate&&post&&followup&&{followup:true,comment_writer:commentWriter,delay:Number(form.get('delay'))}),
         ...(post?{account_id:account,asset_id}:chosen?.post_id?{post_id:chosen.post_id}:{job_id:chosen?.job?.id})});
-      close();
+      setText('');close();
     }catch(err){setError(err.message);}finally{setBusy(false);}
   }
   const title=remove?'Remove '+card.kind:card.id?'Edit '+card.kind:generate?kinds[card.kind]+' writer':'Add '+card.kind;

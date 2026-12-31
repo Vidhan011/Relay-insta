@@ -1,3 +1,5 @@
+import {cancellable} from './bulk-actions.jsx';
+import {useRemember} from './common.jsx';
 import React,{useState} from 'react';
 import { ArrowLeft, ArrowRight, CalendarDays, Check, ChevronRight, Copy, Download, FileImage, GitFork, Plus, Pause, Radio, ShieldCheck, TriangleAlert, Upload, Users } from 'lucide-react';
 import { API, api, Badge, Button, DataTable, date, Definition, Empty, Field, go, LinkButton, Load, Modal, money, number, Pager, Panel, SearchBox, url, useData } from './common.jsx';
@@ -21,27 +23,28 @@ export function AssetPreview({asset,small=false}){
 }
 
 export function UploadForm({brands,initialBrand='',editorial=false,onClose,onSave}){
+  const [uploadText,remember]=useRemember('media-upload:'+initialBrand,null);
   const [busy,setBusy]=useState(false),[error,setError]=useState(''),[fileName,setFileName]=useState('');
   async function submit(e){
     e.preventDefault();setBusy(true);setError('');
     const form=new FormData(e.currentTarget);
     if(!form.get('name'))form.delete('name');
-    try{onSave(await api('/assets/upload','POST',form));}catch(err){setError(err.message);}finally{setBusy(false);}
+    try{const uploaded=await api('/assets/upload','POST',form);remember(null);onSave(uploaded);}catch(err){setError(err.message);}finally{setBusy(false);}
   }
   return <form className="dialog-body form-grid" onSubmit={submit}>
-    <label className="drop"><Upload size={22}/><strong>{fileName||'Choose a creative file'}</strong><small>JPEG, PNG, WebP, MP4 or PDF · up to 32 MB</small><input aria-label="Creative file" required name="file" type="file" accept=".jpg,.jpeg,.png,.webp,.pdf,.mp4" onChange={e=>setFileName(e.target.files[0]?.name||'')}/></label>
+    <label className="drop"><Upload size={22}/><strong>{fileName||'Choose a creative file'}</strong><small>JPEG, PNG, WebP, MP4 or PDF · up to 32 MB</small><small>Images are fitted to the feed with matching borders when needed. Originals stay in Versions.</small><input aria-label="Creative file" required name="file" type="file" accept=".jpg,.jpeg,.png,.webp,.pdf,.mp4" onChange={e=>setFileName(e.target.files[0]?.name||'')}/></label>
     <div className="field-pair"><Field label="Asset name"><input name="name" placeholder="Use filename" maxLength={120}/></Field><Field label="Brand"><select name="brand_id" defaultValue={initialBrand}><option value="">Shared library</option>{brands.map(b=><option key={b.id} value={b.id}>{b.name}</option>)}</select></Field></div>
-    <Field label="Caption"><textarea name="caption" rows="2" maxLength={2200} placeholder="Approved campaign copy"/></Field>
+    <Field label="Caption"><textarea name="caption" rows="2" defaultValue={uploadText||''} onChange={e=>remember(e.target.value)} maxLength={2200} placeholder="Approved campaign copy"/></Field>
     <div className="field-pair"><AssetTermsFields editorial={editorial}/></div>
     {error&&<div className="form-error" role="alert">{error}</div>}
-    <div className="dialog-actions"><Button type="button" onClick={onClose}>Cancel</Button><Button type="submit" tone="primary" icon={Upload} disabled={busy}>{busy?'Uploading…':'Upload creative'}</Button></div>
+    <div className="dialog-actions"><Button type="button" onClick={onClose}>Cancel</Button><Button type="submit" tone="primary" icon={Upload} busy={busy}>{busy?'Uploading…':'Upload creative'}</Button></div>
   </form>;
 }
 export function BrandForm({onClose,onSave}){
   const [error,setError]=useState(''),[busy,setBusy]=useState(false);
   return <form className="dialog-body form-grid" onSubmit={async e=>{e.preventDefault();setBusy(true);setError('');try{onSave(await api('/brands','POST',Object.fromEntries(new FormData(e.currentTarget))));}catch(err){setError(err.message);}finally{setBusy(false);}}}>
     <Field label="Brand name"><input name="name" autoFocus required maxLength={100} placeholder="Brand name"/></Field><Field label="Brand guidelines"><textarea name="guidelines" rows={4} maxLength={3000} placeholder="Voice, approved claims and sponsorship requirements"/></Field>
-    {error&&<div className="form-error">{error}</div>}<div className="dialog-actions"><Button type="button" onClick={onClose}>Cancel</Button><Button type="submit" tone="primary" disabled={busy}>{busy?'Saving…':'Create brand'}</Button></div>
+    {error&&<div className="form-error">{error}</div>}<div className="dialog-actions"><Button type="button" onClick={onClose}>Cancel</Button><Button type="submit" tone="primary" busy={busy}>{busy?'Saving…':'Create brand'}</Button></div>
   </form>;
 }
 function istDay(timestamp){
@@ -58,9 +61,21 @@ function ToggleChoices({options,selected=[],onChange}){
   return <div className="chips">{options.map(option=><button className={selected.includes(option)?'chip chosen':'chip'} type="button" onClick={()=>onChange(selected.includes(option)?selected.filter(s=>s!==option):[...selected,option])} key={option}>{selected.includes(option)&&<Check size={13}/>} {option}</button>)}</div>;
 }
 export function Builder({env,existing,onDone,onClose}){
-  const [draft,set]=useState(()=>defaultDraft(existing,env)),[step,setStep]=useState(0),[query,setQuery]=useState(''),[market,setMarket]=useState(''),[accountPage,setAccountPage]=useState(1),[refresh,tick]=useState(0),[dialog,setDialog]=useState(''),[error,setError]=useState(''),[busy,setBusy]=useState(false),[saved,setSaved]=useState(null),[savedPayload,setSavedPayload]=useState(null);
+  const [backup,remember]=useRemember(env+':builder:'+(existing?.id||'new'),null);
+  const [draft,setDraft]=useState(()=>{
+    const base=defaultDraft(existing,env);
+    if(!backup||backup.updated!==existing?.updated)return base;
+    return {...base,...backup,options:{...base.options,...backup.options,rights_confirmed:false,editorial_confirmed:false,partnership_confirmed:false}};
+  }),[step,setStep]=useState(0),[query,setQuery]=useState(''),[market,setMarket]=useState(''),[accountPage,setAccountPage]=useState(1),[refresh,tick]=useState(0),[dialog,setDialog]=useState(''),[error,setError]=useState(''),[busy,setBusy]=useState(false),[saved,setSaved]=useState(null),[savedPayload,setSavedPayload]=useState(null);
   const brands=useData('/brands',refresh).data||[], assets=useData('/assets',refresh).data||[], accounts=useData(url('/accounts',draft.environment),refresh).data||[];
   const {data:planned}=useData(saved?'/campaigns/'+saved.id:null,refresh,1000);
+  function set(update){
+    const next=update(draft);
+    setDraft(next);
+    const {name,brand_id,objective,brief,audience,budget,currency,starts,ends,account_ids,asset_ids,options}=next;
+    const {rights_confirmed,editorial_confirmed,partnership_confirmed,...safeOptions}=options;
+    if(!saved)remember({name,brand_id,objective,brief,audience,budget,currency,starts,ends,account_ids,asset_ids,options:safeOptions,updated:existing?.updated});
+  }
   const d=(key,v)=>set(prev=>({...prev,[key]:v}));
   const o=(key,v)=>set(prev=>({...prev,options:{...prev.options,[key]:v}}));
   const a=(key,v)=>set(prev=>({...prev,audience:{...prev.audience,[key]:v}}));
@@ -78,6 +93,16 @@ export function Builder({env,existing,onDone,onClose}){
   const selectedAssets=assets.filter(x=>draft.asset_ids.includes(x.id));
   const setSelection=(key,ids)=>set(prev=>({...prev,[key]:ids,options:{...prev.options,[key==='asset_ids'?'rights_confirmed':'editorial_confirmed']:false}}));
   const toggle=(key,id)=>setSelection(key,draft[key].includes(id)?draft[key].filter(s=>s!==id):[...draft[key],id]);
+  const needsFit=x=>draft.environment==='live'&&x.media_type.startsWith('image/')&&
+    (x.media_type!=='image/jpeg'||x.width/x.height<0.8||x.width/x.height>1.91);
+  async function fitAsset(asset){
+    setError('');
+    try{
+      const fitted=await api('/assets/'+asset.id+'/transform','POST',{aspect:'auto'});
+      setSelection('asset_ids',[...draft.asset_ids.filter(id=>id!==asset.id),fitted.id]);
+      tick(i=>i+1);
+    }catch(err){setError(err.message);}
+  }
   const amount=x=>Math.round((Number(x)||0)*100);
   const payload={...draft,budget:amount(draft.budget),options:{...draft.options,
     production:amount(draft.options.production),reserve:amount(draft.options.reserve),
@@ -93,7 +118,7 @@ export function Builder({env,existing,onDone,onClose}){
       if(!current || (changed&&(current.state==='Draft'||planned?.state==='Awaiting Approval'))){
         const rid=saved?.id||existing?.id;
         current=await api('/campaigns'+(rid?'/'+rid:''),rid?'PATCH':'POST',payload);
-        setSaved(current);
+        remember(null);setSaved(current);
         setSavedPayload(JSON.stringify(payload));
       }
       if(plan){await api('/campaigns/'+current.id+'/generate-plan','POST');setSaved({...current,state:'Planning'});tick(i=>i+1);}
@@ -111,6 +136,7 @@ export function Builder({env,existing,onDone,onClose}){
     <form className="builder-form" onSubmit={next}>
       <div className="builder-heading"><p className="section-label">STEP {step+1} OF {STEP_NAMES.length}</p><h3>{STEP_NAMES[step]}</h3></div>
       <div className="builder-fields">
+        {backup&&backup.updated===existing?.updated&&step===0&&<div className="muted">Draft kept in this tab. Reconfirm rights before saving. <button type="button" className="text-button" onClick={()=>{remember(null);setDraft(defaultDraft(existing,env));}}>Reset draft</button></div>}
         {step===0&&<>
           <Field label="Campaign name"><input required autoFocus value={draft.name} maxLength={100} onChange={e=>d('name',e.target.value)} placeholder="e.g. Carrera India Launch"/></Field>
           <div className="field-pair"><Field label="Brand"><div className="inline"><select required value={draft.brand_id} onChange={e=>changeBrand(e.target.value)}><option value="">Select a brand</option>{brands.map(b=><option key={b.id} value={b.id}>{b.name}</option>)}</select><Button type="button" icon={Plus} onClick={()=>setDialog('brand')}>New</Button></div></Field>
@@ -133,7 +159,9 @@ export function Builder({env,existing,onDone,onClose}){
         </>}
         {step===3&&<>
           <div className="inline spread"><span className="muted">Attach publishable media or campaign reference documents.</span><Button type="button" icon={Upload} onClick={()=>setDialog('upload')}>Upload creative</Button></div>
-          <div className="selection-list">{options.map(x=><div key={x.id} className="selector-row"><input type="checkbox" aria-label={'Select '+x.name} checked={draft.asset_ids.includes(x.id)} onChange={()=>toggle('asset_ids',x.id)}/><div className="mini-preview"><AssetPreview asset={x} small/></div><span><strong>{x.name}</strong><small>{disclosureLabel(x)}</small></span>{x.status==='Draft'?<Button type="button" onClick={async()=>{try{await api('/assets/'+x.id+'/approve','POST');tick(i=>i+1);}catch(err){setError(err.message);}}}>Approve</Button>:<Badge>{x.status}</Badge>}</div>)}{!options.length&&<Empty icon={FileImage} title="No creative assets" text="Upload a file to attach it to this campaign."/>}</div>
+          <div className="selection-list">{options.map(x=><div key={x.id} className="selector-row"><input type="checkbox" aria-label={'Select '+x.name} checked={draft.asset_ids.includes(x.id)} onChange={()=>toggle('asset_ids',x.id)}/><div className="mini-preview"><AssetPreview asset={x} small/></div>
+            <span><strong>{x.name}</strong><small>{x.width&&x.height?x.width+' × '+x.height+' · ':''}{disclosureLabel(x)}</small></span>
+            {needsFit(x)?<Button type="button" onClick={()=>fitAsset(x)}>Auto-fit</Button>:x.status==='Draft'?<Button type="button" onClick={async()=>{try{await api('/assets/'+x.id+'/approve','POST');tick(i=>i+1);}catch(err){setError(err.message);}}}>Approve</Button>:<Badge>{x.status}</Badge>}</div>)}{!options.length&&<Empty icon={FileImage} title="No creative assets" text="Upload a file to attach it to this campaign."/>}</div>
         </>}
         {step===4&&<>
           <div className="field-pair"><Field label="Total campaign budget"><input type="number" min="0" step=".01" value={draft.budget} onChange={e=>d('budget',e.target.value)}/></Field><Field label="Currency"><select value={draft.currency} onChange={e=>d('currency',e.target.value)}>{CURRENCIES.map(k=><option key={k}>{k}</option>)}</select></Field></div>
@@ -161,7 +189,7 @@ export function Builder({env,existing,onDone,onClose}){
         </>}
         {error&&<div role="alert" className="form-error">{error}</div>}
       </div>
-      <div className="builder-footer"><Button type="button" icon={ArrowLeft} onClick={()=>step?setStep(step-1):onClose()}>{step?'Back':'Cancel'}</Button><div className="inline">{step>0&&step<6&&<Button type="button" disabled={busy} onClick={()=>save()}>{existing?'Save changes':'Save draft'}</Button>}<Button type="submit" tone="primary" disabled={busy}>{step===6?(saved?'Open campaign':existing?'Save campaign':'Create campaign'):'Continue'} <ArrowRight size={15}/></Button></div></div>
+      <div className="builder-footer"><Button type="button" icon={ArrowLeft} onClick={()=>step?setStep(step-1):onClose()}>{step?'Back':'Cancel'}</Button><div className="inline">{step>0&&step<6&&<Button type="button" disabled={busy} onClick={()=>save()}>{existing?'Save changes':'Save draft'}</Button>}<Button type="submit" tone="primary" busy={busy}>{step===6?(saved?'Open campaign':existing?'Save campaign':'Create campaign'):'Continue'} <ArrowRight size={15}/></Button></div></div>
     </form>
     {dialog==='brand'&&<Modal title="Create brand" onClose={()=>setDialog('')}><BrandForm onClose={()=>setDialog('')} onSave={b=>{changeBrand(b.id);setDialog('');tick(i=>i+1);}}/></Modal>}
     {dialog==='upload'&&<Modal title="Upload creative" onClose={()=>setDialog('')}><UploadForm brands={brands} initialBrand={draft.brand_id} onClose={()=>setDialog('')} editorial={editorial} onSave={x=>{setSelection('asset_ids',[...draft.asset_ids,x.id]);setDialog('');tick(i=>i+1);}}/></Modal>}
@@ -193,8 +221,11 @@ export function AgentSteps({run}){
   if(!run?.steps?.length)return <Empty icon={GitFork} title="No specialist decisions yet" text="Generate a plan to see the orchestration results." />;
   return <div className="agent-steps">{run.steps.map((step,i)=><details key={step.agent}><summary><span className="agent-index">{String(i+1).padStart(2,'0')}</span><div><strong>{step.agent}</strong><small>{step.output.summary}</small></div><Badge>{step.status}</Badge><ChevronRight size={15}/></summary><div className="decision-evidence"><Evidence value={Object.fromEntries(Object.entries(step.output).filter(([key])=>key!=='summary'))}/></div></details>)}</div>;
 }
-export function JobRows({jobs,onSelect}){
-  return jobs.length?<DataTable columns={['Account','Creative','State','Due (IST)','Attempts',' ']}>{jobs.map(j=><tr key={j.id} className="click-row" onClick={()=>onSelect(j.id)}><td><button className="text-link" onClick={e=>{e.stopPropagation();onSelect(j.id);}}>@{j.handle}</button></td><td>{j.asset}</td><td><Badge>{j.state}</Badge></td><td className="mono">{date(j.due,{month:'short',day:'numeric',hour:'2-digit',minute:'2-digit'})}</td><td className="mono">{j.attempt}</td><td><ChevronRight size={15}/></td></tr>)}</DataTable>:<Empty title="No publishing jobs" text="Schedule or start an approved campaign."/>;
+export function JobRows({jobs,onSelect,selection}){
+  return jobs.length?<DataTable columns={[...(selection?['Select']:[]),'Account','Creative','State','Due (IST)','Attempts',' ']}>{jobs.map(j=><tr key={j.id} className="click-row" onClick={()=>onSelect(j.id)}>
+    {selection&&<td onClick={e=>e.stopPropagation()}><input type="checkbox" aria-label={'Select '+j.campaign_id+' @'+j.handle+' '+j.id}
+      disabled={!cancellable(j)} checked={cancellable(j)&&selection.ids.has(j.id)} onChange={()=>selection.toggle(j.id)}/></td>}
+    <td><button className="text-link" onClick={e=>{e.stopPropagation();onSelect(j.id);}}>@{j.handle}</button>{selection&&<div className="muted">{j.campaign_id}</div>}</td><td>{j.asset}</td><td><Badge>{j.state}</Badge></td><td className="mono">{date(j.due,{month:'short',day:'numeric',hour:'2-digit',minute:'2-digit'})}</td><td className="mono">{j.attempt}</td><td><ChevronRight size={15}/></td></tr>)}</DataTable>:<Empty title="No publishing jobs" text="Schedule or start an approved campaign."/>;
 }
 export function CampaignDetail({cid,env,starred,toggleStar,tab='Storyboard',refresh,invalidate,toast,onEdit,onJob,onAsset}){
   const {data:cp,error}=useData('/campaigns/'+cid,refresh,1500);

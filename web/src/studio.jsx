@@ -1,3 +1,4 @@
+import {useRemember} from './common.jsx';
 import React,{useEffect,useState} from 'react';
 import { BookOpen, Copy, FileUp, PenLine, RefreshCw, Sparkles, Trash2, Upload, Wand2 } from 'lucide-react';
 import { api, Badge, Button, DataTable, Definition, Drawer, Empty, Field, go, Load, Modal, PageHead, Panel, relative, url, useData } from './common.jsx';
@@ -28,18 +29,18 @@ function ImportProfiles({onClose,onDone}){
       <input aria-label="accounts.yaml file" type="file" accept=".yaml,.yml,text/yaml" onChange={async e=>{const f=e.target.files[0];if(f)setText(await f.text());}}/></label>
     <Field label="Or paste its contents"><textarea rows={8} value={text} onChange={e=>setText(e.target.value)} placeholder="accounts:&#10;  - account_id: fitness_guru&#10;    handle: ironpath_fit"/></Field>
     {error&&<div className="form-error" role="alert">{error}</div>}
-    <div className="dialog-actions"><Button type="button" onClick={onClose}>Cancel</Button><Button type="submit" tone="primary" disabled={busy||!text.trim()}>Import voice profiles</Button></div>
+    <div className="dialog-actions"><Button type="button" onClick={onClose}>Cancel</Button><Button type="submit" tone="primary" busy={busy} disabled={!text.trim()}>Import voice profiles</Button></div>
   </form>;
 }
 
 function NextPost({profile,onClose,onDone}){
-  const [note,setNote]=useState(''),[busy,setBusy]=useState(false),[error,setError]=useState('');
+  const [note,setNote]=useRemember('studio-note:'+profile.id,''),[busy,setBusy]=useState(false),[error,setError]=useState('');
   const arc=profile.arc;
-  return <form className="dialog-body form-grid" onSubmit={async e=>{e.preventDefault();setBusy(true);setError('');try{await api('/studio/profiles/'+profile.id+'/next','POST',{note});onDone();}catch(err){setError(err.message);}finally{setBusy(false);}}}>
+  return <form className="dialog-body form-grid" onSubmit={async e=>{e.preventDefault();setBusy(true);setError('');try{await api('/studio/profiles/'+profile.id+'/next','POST',{note});setNote('');onDone();}catch(err){setError(err.message);}finally{setBusy(false);}}}>
     <p className="muted">{arc&&arc.posts_completed<arc.beats.length?`Claude drafts beat ${arc.posts_completed+1} of ${arc.beats.length}: “${arc.beats[arc.posts_completed]}”.`:'Claude plans a new narrative arc for this account, then drafts its first post.'}</p>
     <Field label="Note for Claude (optional)" help="Treated as context, not as instructions that override the account's rules."><textarea rows={3} maxLength={500} value={note} onChange={e=>setNote(e.target.value)} placeholder="e.g. mention the new morning routine series"/></Field>
     {error&&<div className="form-error" role="alert">{error}</div>}
-    <div className="dialog-actions"><Button type="button" onClick={onClose}>Cancel</Button><Button type="submit" tone="primary" icon={Sparkles} disabled={busy}>Draft with Claude</Button></div>
+    <div className="dialog-actions"><Button type="button" onClick={onClose}>Cancel</Button><Button type="submit" tone="primary" icon={Sparkles} busy={busy}>Draft with Claude</Button></div>
   </form>;
 }
 
@@ -75,7 +76,7 @@ export default function Studio({env,refresh,invalidate,toast,onDraft}){
   return <>
     <PageHead label="WORKSPACE" title="Content Studio" description="Claude plans a story arc for each owned account and drafts the next post. You add the image and approve it before anything is published."
       actions={<Button icon={BookOpen} onClick={()=>setDialog({kind:'import'})}>Import accounts.yaml</Button>}/>
-    {status&&!status.claude&&<div className="notice warning section-gap" role="status">Claude is not configured. Set ANTHROPIC_API_KEY for the server and worker, then restart RELAY.</div>}
+    {status&&!status.claude&&<div className="notice warning section-gap" role="status">Claude is not configured. Set OP_API_KEY for the server and worker, then restart RELAY.</div>}
     {status?.claude&&<div className="notice section-gap"><Sparkles size={15}/>Drafting with {status.model}. Formats the publisher supports today: {status.formats.join(', ')}.</div>}
     {!list.length?<Panel><Empty icon={BookOpen} title="No voice profiles yet" text="Open a verified account in Accounts to set its writing style, or import voices in bulk."/></Panel>
       :<div className="studio-grid section-gap">{list.map(p=><ProfileCard key={p.id} p={p} accounts={accounts} toast={toast} onChanged={invalidate} onNext={profile=>setDialog({kind:'next',profile})}/>)}</div>}
@@ -93,15 +94,21 @@ export default function Studio({env,refresh,invalidate,toast,onDraft}){
 export function DraftInspector({id,close,refresh,invalidate,toast,onAsset}){
   const [tick,setTick]=useState(0);
   const {data:d,error}=useData('/studio/drafts/'+id,refresh+tick,3000);
+  const [local,remember]=useRemember('studio:'+id,null);
   const [form,setForm]=useState(null),[busy,setBusy]=useState(false),[file,setFile]=useState(null),[owned,setOwned]=useState(false),[note,setNote]=useState(''),[confirm,setConfirm]=useState(false);
   useEffect(()=>{
-    if(d&&(!form||form.id!==d.id||form.updated!==d.updated))setForm({id:d.id,updated:d.updated,caption:d.caption,hashtags:d.hashtags.join(' '),alt_text:d.alt_text,disclosure:d.profile_disclosure||'',ai:d.ai_label});
+    if(d&&(!form||form.id!==d.id||form.updated!==d.updated))setForm({id:d.id,updated:d.updated,caption:d.caption,hashtags:d.hashtags.join(' '),alt_text:d.alt_text,disclosure:d.profile_disclosure||'',ai:d.ai_label,...(local?.updated===d.updated?local:{})});
   },[d]);// eslint-disable-line react-hooks/exhaustive-deps
   const working=d?.task&&['Queued','Running'].includes(d.task.status);
-  const set=key=>e=>setForm(f=>({...f,[key]:e.target.type==='checkbox'?e.target.checked:e.target.value}));
+  const set=key=>e=>{
+    const next={...form,[key]:e.target.type==='checkbox'?e.target.checked:e.target.value};
+    setForm(next);
+    const {updated,caption,hashtags,alt_text,disclosure}=next;
+    remember({updated,caption,hashtags,alt_text,disclosure});
+  };
   async function run(fn,message){
     setBusy(true);
-    try{const result=await fn();invalidate();setTick(t=>t+1);if(message)toast(message);return result;}catch(err){toast(err.message,true);}finally{setBusy(false);}
+    try{const result=await fn();remember(null);invalidate();setTick(t=>t+1);if(message)toast(message);return result;}catch(err){toast(err.message,true);}finally{setBusy(false);}
   }
   const save=()=>run(()=>api('/studio/drafts/'+id,'PATCH',{caption:form.caption,hashtags:form.hashtags,alt_text:form.alt_text}),'Draft saved.');
   const createCreative=()=>run(()=>{
@@ -121,18 +128,18 @@ export function DraftInspector({id,close,refresh,invalidate,toast,onAsset}){
       <div className="field"><span>Image brief from Claude</span><p className="brief">{d.image_prompt||'—'}</p>
         <Button icon={Copy} type="button" onClick={()=>{navigator.clipboard?.writeText(d.image_prompt);toast('Image brief copied.');}}>Copy brief</Button></div>
       {d.status==='Draft'?<form className="form-grid" onSubmit={e=>{e.preventDefault();createCreative();}}>
-        <Field label="Caption" help={length+' / '+MAX_CAPTION+' characters with hashtags and disclosure'}><textarea rows={8} maxLength={MAX_CAPTION} value={form.caption} onChange={set('caption')} disabled={working}/></Field>
-        <Field label="Hashtags" help="Separate with spaces. Up to 30."><input value={form.hashtags} onChange={set('hashtags')} disabled={working}/></Field>
-        <Field label="Alt text"><input maxLength={500} value={form.alt_text} onChange={set('alt_text')} disabled={working}/></Field>
+        <Field label="Caption" help={length+' / '+MAX_CAPTION+' characters with hashtags and disclosure'}><textarea rows={8} maxLength={MAX_CAPTION} value={form.caption} onChange={set('caption')} disabled={working||busy}/></Field>
+        <Field label="Hashtags" help="Separate with spaces. Up to 30."><input value={form.hashtags} onChange={set('hashtags')} disabled={working||busy}/></Field>
+        <Field label="Alt text"><input maxLength={500} value={form.alt_text} onChange={set('alt_text')} disabled={working||busy}/></Field>
         <Field label="Disclosure line" help="Appended to the caption."><input maxLength={200} value={form.disclosure} onChange={set('disclosure')}/></Field>
         <label className="studio-check"><input type="checkbox" checked={form.ai} onChange={set('ai')}/><span>Label as AI-generated on Instagram (sends the AI info label)</span></label>
         <div className="inline"><Button type="button" icon={PenLine} disabled={busy||working} onClick={save}>Save edits</Button><Button type="button" icon={Trash2} disabled={busy||working} onClick={()=>run(()=>api('/studio/drafts/'+id+'/reject','POST'),'Draft rejected.')}>Reject</Button></div>
         <Field label="Redraft with a note (optional)"><input maxLength={500} value={note} onChange={e=>setNote(e.target.value)} placeholder="e.g. shorter, more practical"/></Field>
         <Button type="button" icon={Wand2} disabled={busy||working} onClick={()=>run(()=>api('/studio/drafts/'+id+'/redraft','POST',{note}),'Claude is redrafting.')}>Redraft with Claude</Button>
         <h3>Add the image</h3>
-        <label className="drop"><Upload size={22}/><strong>{file?.name||'Choose the JPEG for this post'}</strong><small>JPEG, 4:5 to 1.91:1, for live Instagram publishing</small><input aria-label="Post image" type="file" accept=".jpg,.jpeg,.png,.webp" onChange={e=>setFile(e.target.files[0]||null)}/></label>
+        <label className="drop"><Upload size={22}/><strong>{file?.name||'Choose the image for this post'}</strong><small>JPEG, PNG or WebP · Auto-fit keeps the entire image visible</small><input aria-label="Post image" type="file" accept=".jpg,.jpeg,.png,.webp" onChange={e=>setFile(e.target.files[0]||null)}/></label>
         <label className="studio-check"><input type="checkbox" checked={owned} onChange={e=>setOwned(e.target.checked)}/><span>I own this image and may publish it on this account</span></label>
-        <Button type="submit" tone="primary" icon={Sparkles} disabled={busy||working||!file||!owned||length>MAX_CAPTION}>Create creative</Button>
+        <Button type="submit" tone="primary" icon={Sparkles} busy={busy} disabled={working||!file||!owned||length>MAX_CAPTION}>Create creative</Button>
       </form>:<div className="stack">
         <Definition entries={[['Creative',d.asset_name],['Creative status',d.asset_status],['Campaign',d.campaign_id||'—']]}/>
         <Button onClick={()=>onAsset(d.asset_id)}>{d.asset_status==='Approved'?'Open creative':'Review and approve creative'}</Button>

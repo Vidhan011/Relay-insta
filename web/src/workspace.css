@@ -277,3 +277,22 @@ body:has(.overlay){overflow:hidden}
   .writer-actions .button{padding-inline:10px}
 }
 @media(min-width:761px){.composer-footer .preview-jump{display:none}}
+
+.busy-ring{display:inline-block;flex:none;width:14px;height:14px;border:2px solid currentColor;border-right-color:transparent;border-radius:50%;animation:relay-progress .8s linear infinite}
+.task-status{display:flex;align-items:center;gap:10px;padding:12px 14px;border:1px solid var(--line);border-radius:10px;margin-bottom:16px;font-size:13px;color:var(--accent-text);background:var(--panel)}
+.button[aria-busy=true]{cursor:progress;opacity:.9}
+@keyframes relay-progress{to{transform:rotate(360deg)}}
+@media(prefers-reduced-motion:reduce){.busy-ring{animation:none}}
+
+.bulk-actions,.bulk-actions label{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.bulk-actions{padding:10px 16px;border-bottom:1px solid var(--line);font-size:13px}
+.library .bulk-actions{padding:0 0 14px;border:0}
+.bulk-actions label,.campaign-select{cursor:pointer}
+.bulk-actions input[type=checkbox],.campaign-select,td input[type=checkbox]{width:17px;height:17px;accent-color:var(--accent);margin:0}
+.bulk-review{max-height:32vh;overflow:auto;list-style:none;margin:0;padding:0;border:1px solid var(--line);border-radius:8px}
+.bulk-review li{padding:8px 12px;font-size:13px;overflow-wrap:anywhere}
+.bulk-review li+li{border-top:1px solid var(--line)}
+.library-card .campaign-select{position:absolute;top:16px;left:15px;z-index:1}
+.library-list .library-card a{padding-left:46px}
+.library-list .library-card .campaign-select{top:calc(50% - 8px)}
+.library-card[data-selected=true]{outline:2px solid var(--accent);outline-offset:-1px}

@@ -54,8 +54,16 @@ def spec(app,prefix):
                     if route.endpoint in ("verify_profile", "save_voice"):
                         fields = ["id"] if route.endpoint=="verify_profile" else ["account_id","niche","voice","audience"]
                         schema={"type":"object","required":fields,"properties":{k:STRING for k in fields}}
+                    if route.endpoint in ("delete_campaigns", "cancel_selected_jobs"):
+                        deleting = route.endpoint == "delete_campaigns"
+                        fields = {"ids":{"type":"array","items":ID,"minItems":1,"maxItems":50000},
+                                  "environment":{"enum":["simulation","live"]},
+                                  "confirm":{"const":"DELETE" if deleting else "CANCEL"}}
+                        if deleting:
+                            fields["job_count"] = {"type":"integer","minimum":0}
+                        schema = {"type":"object","required":list(fields),"properties":fields}
                     content={"application/json":{"schema":schema}}
-                op["requestBody"]={"required":route.endpoint in ("upload","campaigns","campaign_detail","verify_profile","save_voice"),"content":content}
+                op["requestBody"]={"required":route.endpoint in ("upload","campaigns","campaign_detail","verify_profile","save_voice","delete_campaigns","cancel_selected_jobs"),"content":content}
             if route.endpoint=="campaign_action":
                 for p in op["parameters"]:
                     if p["name"]=="action":

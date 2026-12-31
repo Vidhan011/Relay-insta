@@ -32,6 +32,8 @@ class ProfileTests(unittest.TestCase):
             result = self.post("/browserless/sync")
             self.assertEqual(len(result["profiles"]),101)
             self.assertNotIn("private", str(result))
+            self.assertEqual(self.get("/browserless/profiles"),result)
+            self.assertTrue(result["synced_at"])
             launch.assert_not_called()
 
     def test_alias_and_session_without_local_profile(self):
@@ -94,6 +96,13 @@ class ProfileTests(unittest.TestCase):
         with self.assertRaises(meta.ProviderError):
             meta.list_media({},{"login_method":"instagram","token":b"old"})
 
+    def test_session_timeout_uses_plan_unless_configured(self):
+        with patch.dict(os.environ, {"BROWSERLESS_TOKEN": "test"}):
+            os.environ.pop("BROWSERLESS_TIMEOUT_MS", None)
+            self.assertNotIn("timeout", parse_qs(urlsplit(browser_runtime._browserless_url("test")).query))
+            os.environ["BROWSERLESS_TIMEOUT_MS"] = "600000"
+            self.assertEqual(parse_qs(urlsplit(browser_runtime._browserless_url("test")).query)["timeout"], ["600000"])
+
     def test_endpoint(self):
         with patch.dict(os.environ,BROWSERLESS_TOKEN="token"):
             self.assertEqual(parse_qs(urlsplit(browser_runtime._browserless_url("alias +")).query)["profile"],["alias +"])
@@ -143,3 +152,12 @@ class ProfileTests(unittest.TestCase):
                 self.assertEqual(db.one(c,"SELECT status FROM accounts")["status"],"Ready")
                 self.assertFalse(c.execute("pragma foreign_key_check").fetchall())
                 self.assertEqual(c.execute("pragma integrity_check").fetchone()[0],"ok")
+
+    def test_quota_failure_does_not_revoke_verified_profile(self):
+        aid = self.register()
+        with patch.object(browserless, "inventory", return_value={"abc": self.item}), \
+                patch.object(profile, "session", side_effect=meta.BrowserCapacity()):
+            result = self.post("/browserless/verify", {"id": "abc"}, 429)
+        self.assertIn("limit", result["error"])
+        self.assertEqual(self.get("/accounts/"+aid)["status"], "Ready")
+        self.assertIsNone(self.get("/browserless/activity")["active"])
